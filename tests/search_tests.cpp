@@ -7,7 +7,9 @@
 #include "transposition.h"
 #include "check.h"
 
+#include <chrono>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -29,7 +31,6 @@ void test_transposition_table_basic() {
   // Probe should find it
   aurora::TTEntry entry;
   CHECK(tt.probe(key1, entry));
-  CHECK(entry.key == key1);
   CHECK(entry.bestMove == test_move);
   CHECK(entry.score == score);
   CHECK(entry.depth == depth);
@@ -386,6 +387,124 @@ void test_search_repetition_history() {
   std::cout << "[OK] Repetition history and IID\n";
 }
 
+aurora::Move findMove(const aurora::Position& position, const std::string& text) {
+  aurora::MoveList moves;
+  aurora::generateLegalMoves(position, moves);
+  for (std::size_t i = 0; i < moves.size(); ++i) {
+    if (aurora::toUci(moves[i]) == text) return moves[i];
+  }
+  return aurora::kNullMove;
+}
+
+void test_search_is_deterministic() {
+  const char* fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
+  aurora::Position position;
+  CHECK(position.setFromFEN(fen));
+  aurora::Search first;
+  aurora::Search second;
+  const aurora::Move move = first.start(position, 7);
+  CHECK(second.start(position, 7) == move);
+  CHECK(second.nodesSearched() == first.nodesSearched());
+
+  // clear() forgets everything the previous search learned.
+  second.clear();
+  CHECK(second.start(position, 7) == move);
+  CHECK(second.nodesSearched() == first.nodesSearched());
+  CHECK(position.toFEN() == fen);
+  std::cout << "[OK] Search is deterministic\n";
+}
+
+void test_search_tactics() {
+  struct Tactic { const char* fen; const char* best; int depth; };
+  const Tactic tactics[] = {
+    {"2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1", "g3g6", 11},
+    {"5rk1/1ppb3p/p1pb4/6q1/3P1p1r/2P1R2P/PP1BQ1P1/5RKN w - - 0 1", "e3g3", 10},
+    {"r1bq2rk/pp3pbp/2p1p1pQ/7P/3P4/2PB1N2/PP3PPR/2KR4 w - - 0 1", "h6h7", 8},
+    {"7k/p7/1R5K/6r1/6p1/6P1/8/8 w - - 0 1", "b6b7", 10},
+    {"8/4P1k1/8/8/8/8/1r6/4K3 w - - 0 1", "e7e8q", 4},    // quiet promotion
+    {"3r4/2P2k2/8/8/8/8/8/4K3 w - - 0 1", "c7d8q", 4},    // capturing promotion
+  };
+  for (const Tactic& tactic : tactics) {
+    aurora::Position position;
+    CHECK(position.setFromFEN(tactic.fen));
+    aurora::Search search;
+    const std::string move = aurora::toUci(search.start(position, tactic.depth));
+    if (move != tactic.best) std::cerr << tactic.fen << " played " << move << "\n";
+    CHECK(move == tactic.best);
+  }
+  std::cout << "[OK] Tactics\n";
+}
+
+void test_search_draws() {
+  aurora::Search search;
+  aurora::Position position;
+
+  // Neither side can win, whatever the piece values say.
+  CHECK(position.setFromFEN("4k3/8/8/8/8/8/8/3BK3 w - - 0 1"));
+  search.start(position, 6);
+  CHECK(search.getScore(position) == 0);
+
+  // A queen down, white saves itself with perpetual check.
+  CHECK(position.setFromFEN("3Q4/5pkp/8/8/8/7P/qr4PK/1r6 w - - 0 1"));
+  search.clear();
+  search.start(position, 10);
+  CHECK(search.getScore(position) == 0);
+
+  // One move before the fifty-move limit, with no capture, pawn move or mate.
+  CHECK(position.setFromFEN("7k/8/8/8/8/8/8/RK6 w - - 99 80"));
+  search.clear();
+  search.start(position, 4);
+  CHECK(search.getScore(position) == 0);
+
+  // ...but mate on the hundredth ply still wins.
+  CHECK(position.setFromFEN("7k/8/6K1/8/8/8/8/R7 w - - 99 80"));
+  search.clear();
+  CHECK(aurora::toUci(search.start(position, 4)) == "a1a8");
+  CHECK(search.getScore(position) == aurora::kScoreMate - 1);
+  std::cout << "[OK] Draw rules\n";
+}
+
+void test_stopped_search_leaves_clean_state() {
+  // Searches cut off at many different points must not poison the hash table:
+  // the mate has to be found afterwards, and every move returned must be legal.
+  aurora::Position position;
+  CHECK(position.setFromFEN(
+      "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4"));
+  const std::string fen = position.toFEN();
+  aurora::Search search;
+  for (std::uint64_t nodes = 1; nodes < 3000; nodes += 37) {
+    const aurora::Move move = search.start(position, 20, nodes);
+    CHECK(search.nodesSearched() <= nodes + 1);
+    CHECK(findMove(position, aurora::toUci(move)) == move);
+    CHECK(position.toFEN() == fen);
+    CHECK(position.verify());
+  }
+  CHECK(aurora::toUci(search.start(position, 3)) == "h5f7");
+
+  // A stop that arrives before the search starts is honoured.
+  search.prepare(false);
+  search.stop();
+  CHECK(search.start(position, 30) != aurora::kNullMove);
+  CHECK(search.nodesSearched() < 10);
+  search.prepare(false);
+  CHECK(aurora::toUci(search.start(position, 3)) == "h5f7");
+  std::cout << "[OK] Stopped searches leave clean state\n";
+}
+
+void test_time_limit() {
+  aurora::Position position;
+  CHECK(position.setFromFEN("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
+  aurora::Search search;
+  aurora::SearchLimits limits;
+  limits.hard_time_ms = 100;
+  const auto start = std::chrono::steady_clock::now();
+  search.start(position, limits);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(elapsed >= std::chrono::milliseconds(95));
+  CHECK(elapsed < std::chrono::milliseconds(1000));
+  std::cout << "[OK] Hard time limit\n";
+}
+
 }  // namespace
 
 int main() {
@@ -406,6 +525,11 @@ int main() {
   test_search_move_quality();
   test_search_quiescence();
   test_search_repetition_history();
+  test_search_is_deterministic();
+  test_search_tactics();
+  test_search_draws();
+  test_stopped_search_leaves_clean_state();
+  test_time_limit();
   
   std::cout << "\nAll search tests passed!\n";
   return 0;

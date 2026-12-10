@@ -1,7 +1,6 @@
 #include "uci.h"
 
 #include "evaluate.h"
-#include "makemove.h"
 #include "move.h"
 #include "movegen.h"
 #include "nnue.h"
@@ -9,54 +8,107 @@
 #include "search.h"
 
 #include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 
 namespace aurora {
 
-Uci::Uci() : position_(), search_(), debug_(false) {}
+namespace {
+
+// Finds the legal move written as `text`, or kNullMove.
+Move parseLegalMove(const Position& position, const std::string& text) {
+  MoveList legal_moves;
+  generateLegalMoves(position, legal_moves);
+  for (std::size_t i = 0; i < legal_moves.size(); ++i) {
+    if (toUci(legal_moves[i]) == text) {
+      return legal_moves[i];
+    }
+  }
+  return kNullMove;
+}
+
+std::string formatInfo(const SearchInfo& info) {
+  std::ostringstream out;
+  out << "info depth " << info.depth << " score ";
+  if (isMateScore(info.score)) {
+    out << "mate " << mateInMoves(info.score);
+  } else {
+    out << "cp " << info.score;
+  }
+  out << " nodes " << info.nodes
+      << " nps " << info.nodes * 1000 / static_cast<std::uint64_t>(std::max(1, info.elapsed_ms))
+      << " hashfull " << info.hashfull
+      << " time " << info.elapsed_ms;
+  if (!info.pv.empty()) {
+    out << " pv";
+    for (const Move move : info.pv) {
+      out << ' ' << toUci(move);
+    }
+  }
+  return out.str();
+}
+
+}  // namespace
+
+Uci::Uci() : Uci(std::cin, std::cout) {}
+
+Uci::Uci(std::istream& in, std::ostream& out) : in_(in), out_(out) {
+  game_keys_.push_back(position_.key());
+}
 
 Uci::~Uci() {
   waitForSearch();
 }
 
+void Uci::send(const std::string& line) {
+  const std::lock_guard<std::mutex> lock(output_mutex_);
+  out_ << line << std::endl;
+}
+
+void Uci::releaseBestMove() {
+  {
+    const std::lock_guard<std::mutex> lock(hold_mutex_);
+    hold_best_move_ = false;
+  }
+  hold_changed_.notify_all();
+}
+
 void Uci::waitForSearch() {
-  if (search_thread_ && search_thread_->joinable()) {
+  if (search_thread_.joinable()) {
     search_.stop();
-    search_thread_->join();
-    search_thread_.reset();
+    releaseBestMove();
+    search_thread_.join();
   }
 }
 
 void Uci::run() {
   std::string line;
-
-  while (std::getline(std::cin, line)) {
-    if (line.empty()) {
-      continue;
-    }
-
+  while (std::getline(in_, line)) {
     if (debug_) {
       std::cerr << "UCI received: " << line << std::endl;
     }
-
     if (handleCommand(line)) {
       break;  // quit command
     }
   }
+  waitForSearch();
 }
 
 bool Uci::handleCommand(const std::string& line) {
-  // Parse command and arguments
   std::istringstream iss(line);
   std::string command;
-  iss >> command;
+  if (!(iss >> command)) {
+    return false;
+  }
 
   if (command == "uci") {
     handleUci();
   } else if (command == "isready") {
-    handleIsReady();
+    // Must be answered straight away, and must not disturb a running search.
+    send("readyok");
   } else if (command == "ucinewgame") {
     handleUciNewGame();
   } else if (command == "position") {
@@ -66,7 +118,11 @@ bool Uci::handleCommand(const std::string& line) {
   } else if (command == "setoption") {
     handleSetOption(iss);
   } else if (command == "stop") {
-    handleStop();
+    waitForSearch();
+  } else if (command == "ponderhit") {
+    // Keep searching, now on the clock.
+    search_.ponderHit();
+    releaseBestMove();
   } else if (command == "quit") {
     waitForSearch();
     return true;
@@ -74,257 +130,166 @@ bool Uci::handleCommand(const std::string& line) {
     handleDebug(iss);
   } else if (command == "print") {
     handlePrint();  // Debug: print internal state
-  } else {
-    // Unknown command - silently ignore
-    if (debug_) {
-      std::cerr << "Unknown UCI command: " << command << std::endl;
-    }
+  } else if (debug_) {
+    std::cerr << "Unknown UCI command: " << command << std::endl;
   }
-
-  return false;  // Continue running
+  return false;
 }
 
 void Uci::handleUci() {
-  std::cout << "id name Aurora" << std::endl;
-  std::cout << "id author Aurora Team" << std::endl;
-  std::cout << "option name Hash type spin default 64 min 1 max 4096" << std::endl;
-  std::cout << "option name UseNNUE type check default false" << std::endl;
-  std::cout << "option name NNUEFile type string default" << std::endl;
-  std::cout << "uciok" << std::endl;
-}
-
-void Uci::handleIsReady() {
-  waitForSearch();
-  std::cout << "readyok" << std::endl;
+  send("id name Aurora");
+  send("id author Aurora Team");
+  send("option name Hash type spin default 64 min 1 max 4096");
+  send("option name Ponder type check default false");
+  send("option name UseNNUE type check default false");
+  send("option name NNUEFile type string default <empty>");
+  send("uciok");
 }
 
 void Uci::handleUciNewGame() {
   waitForSearch();
   position_.set_startpos();
-  search_.clearTT();
-  game_keys_.clear();
-  game_keys_.push_back(position_.key());
+  search_.clear();
+  game_keys_.assign(1, position_.key());
 }
 
 void Uci::handlePosition(std::istringstream& iss) {
   waitForSearch();
-  game_keys_.clear();
+
+  // "startpos", "fen <fields>", or just the FEN fields, then optionally "moves".
+  std::string fen;
   std::string token;
-  iss >> token;
-
-  bool need_moves = false;
-
-  if (token == "startpos") {
-    position_.set_startpos();
-    // Check for "moves" keyword
-    std::string next;
-    if (iss >> next && next == "moves") {
-      need_moves = true;
+  while (iss >> token && token != "moves") {
+    if (fen.empty() && token == "fen") {
+      continue;
     }
-  } else if (token == "fen") {
-    std::string fen;
-    std::string word;
-    int field_count = 0;
-
-    while (iss >> word) {
-      if (word == "moves") {
-        need_moves = true;
-        break;
-      }
-      if (!fen.empty()) fen += " ";
-      fen += word;
-      field_count++;
-      if (field_count >= 6) {
-        // Check if next token is "moves"
-        std::string next;
-        if (iss >> next && next == "moves") {
-          need_moves = true;
-        }
-        break;
-      }
-    }
-
-    while (!fen.empty() && fen.back() == ' ') fen.pop_back();
-
-    if (!position_.setFromFEN(fen)) {
-      if (debug_) {
-        std::cerr << "Invalid FEN: " << fen << std::endl;
-      }
-      return;
-    }
-  } else {
-    std::string rest_of_line;
-    std::getline(iss, rest_of_line);
-    std::string full_line = token;
-    if (!rest_of_line.empty()) full_line += " " + rest_of_line;
-
-    std::size_t moves_pos = full_line.find(" moves ");
-    std::string fen;
-
-    if (moves_pos != std::string::npos) {
-      fen = full_line.substr(0, moves_pos);
-      need_moves = true;
-      // Re-populate iss with the moves portion
-      std::string moves_str = full_line.substr(moves_pos + 7);
-      iss.clear();
-      iss.str(moves_str);
-    } else {
-      fen = full_line;
-    }
-    while (!fen.empty() && fen[0] == ' ') fen.erase(0, 1);
-    while (!fen.empty() && fen.back() == ' ') fen.pop_back();
-
-    if (!position_.setFromFEN(fen)) {
-      if (debug_) {
-        std::cerr << "Invalid FEN: " << fen << std::endl;
-      }
-      return;
-    }
+    if (!fen.empty()) fen += ' ';
+    fen += token;
   }
 
-  game_keys_.push_back(position_.key());
+  if (!position_.setFromFEN(fen)) {
+    send("info string Ignored invalid position: " + fen);
+    return;  // The previous position is still in place.
+  }
+  game_keys_.assign(1, position_.key());
 
-  if (need_moves) {
-    std::string move_str;
-    while (iss >> move_str) {
-      Move move = fromUci(move_str);
-      if (move == kNullMove) {
-        if (debug_) {
-          std::cerr << "Invalid move: " << move_str << std::endl;
-        }
-        continue;
-      }
-
-      MoveList legal_moves;
-      generateLegalMoves(position_, legal_moves);
-
-      Move matched_move = kNullMove;
-      for (std::size_t i = 0; i < legal_moves.size(); ++i) {
-        const Move legal = legal_moves[i];
-        if (from_square(legal) == from_square(move) &&
-            to_square(legal) == to_square(move) &&
-            promotion_piece(legal) == promotion_piece(move)) {
-          matched_move = legal;
-          break;
-        }
-      }
-
-      if (matched_move != kNullMove) {
-        position_.apply_move(matched_move);
-        game_keys_.push_back(position_.key());
-      } else {
-        if (debug_) {
-          std::cerr << "Move not legal: " << move_str << std::endl;
-        }
-      }
+  while (iss >> token) {
+    const Move move = parseLegalMove(position_, token);
+    if (move == kNullMove) {
+      // Later moves were meant for a position we cannot reach.
+      send("info string Illegal move " + token + "; ignored it and any after it");
+      break;
     }
+    position_.apply_move(move);
+    game_keys_.push_back(position_.key());
   }
 }
 
 void Uci::handleGo(std::istringstream& iss) {
   waitForSearch();
 
-  std::string token;
-  int depth = 0;
-  int movetime = 0;
-  int wtime = 0, btime = 0, winc = 0, binc = 0, movestogo = 0;
+  SearchLimits limits;
   bool depth_set = false;
   bool infinite = false;
+  bool ponder = false;
+  int movetime = 0;
+  int movestogo = 0;
+  int time_left[2] = {0, 0};
+  int increment[2] = {0, 0};
+  bool has_clock[2] = {false, false};
 
+  const auto read_int = [&iss](int& value) {
+    if (!(iss >> value)) {
+      value = 0;
+      iss.clear();
+    }
+  };
+
+  std::string token;
   while (iss >> token) {
-    if (token == "depth") { iss >> depth; depth_set = true; }
-    else if (token == "movetime") { iss >> movetime; }
-    else if (token == "wtime") { iss >> wtime; }
-    else if (token == "btime") { iss >> btime; }
-    else if (token == "winc") { iss >> winc; }
-    else if (token == "binc") { iss >> binc; }
-    else if (token == "movestogo") { iss >> movestogo; }
-    else if (token == "infinite") { infinite = true; }
+    if (token == "depth") {
+      read_int(limits.max_depth);
+      limits.max_depth = std::max(1, limits.max_depth);
+      depth_set = true;
+    } else if (token == "nodes") {
+      long long nodes = 0;
+      if (!(iss >> nodes)) iss.clear();
+      limits.max_nodes = static_cast<std::uint64_t>(std::max(0LL, nodes));
+    } else if (token == "mate") {
+      read_int(limits.mate_in);
+    } else if (token == "movetime") {
+      read_int(movetime);
+    } else if (token == "wtime") {
+      read_int(time_left[0]);
+      has_clock[0] = true;
+    } else if (token == "btime") {
+      read_int(time_left[1]);
+      has_clock[1] = true;
+    } else if (token == "winc") {
+      read_int(increment[0]);
+    } else if (token == "binc") {
+      read_int(increment[1]);
+    } else if (token == "movestogo") {
+      read_int(movestogo);
+    } else if (token == "infinite") {
+      infinite = true;
+    } else if (token == "ponder") {
+      ponder = true;
+    } else {
+      // Moves after "searchmoves"; anything else is not a move and is skipped.
+      const Move move = parseLegalMove(position_, token);
+      if (move != kNullMove) limits.search_moves.push_back(move);
+    }
   }
 
-  SearchLimits limits;
-
-  if (infinite) {
-    limits.max_depth = 64;
-  } else if (depth_set) {
-    limits.max_depth = depth;
-    limits.hard_time_ms = movetime > 0 ? movetime : 0;
-    limits.soft_time_ms = limits.hard_time_ms;
-  } else if (movetime > 0) {
-    limits.max_depth = 64;
-    limits.hard_time_ms = movetime;
-    limits.soft_time_ms = movetime;
-  } else {
-    // Clock-based time management
-    const bool white_to_move = (position_.side_to_move() == Color::White);
-    const int remaining = white_to_move ? wtime : btime;
-    const int increment = white_to_move ? winc : binc;
-
-    if (remaining > 0) {
-      limits.max_depth = 64;
-      int mtg = movestogo > 0 ? movestogo : 30;
-      int base = remaining / mtg + increment * 3 / 4;
-      // Safety: never use more than 1/3 of remaining time
-      int max_use = remaining / 3;
-      if (base > max_use) base = max_use;
-      // Minimum 10ms
-      if (base < 10) base = 10;
-      limits.soft_time_ms = base;
-      limits.hard_time_ms = std::min(base * 3, remaining - 50);
-      if (limits.hard_time_ms < 10) limits.hard_time_ms = 10;
-    } else {
-      limits.max_depth = 6;
+  const int us = static_cast<int>(position_.side_to_move());
+  if (!infinite) {
+    if (movetime > 0) {
+      limits.hard_time_ms = movetime;  // No soft limit: use all of it.
+    } else if (has_clock[us]) {
+      const int remaining = std::max(1, time_left[us]);
+      const int moves_left = movestogo > 0 ? movestogo : 30;
+      // Never plan to use more than a third of what is left.
+      const int target = std::max(
+          10, std::min(remaining / moves_left + increment[us] * 3 / 4, remaining / 3));
+      limits.soft_time_ms = target;
+      limits.hard_time_ms = std::max(10, std::min(target * 3, remaining - 50));
+    } else if (!depth_set && limits.max_nodes == 0 && limits.mate_in <= 0 && !ponder) {
+      limits.max_depth = 6;  // A bare "go".
     }
   }
 
   limits.game_history = &game_keys_;
+  limits.on_depth = [this](const SearchInfo& info) { send(formatInfo(info)); };
 
-  // Copy position for the search thread
-  Position search_pos = position_;
-  search_thread_ = std::make_unique<std::thread>([this, search_pos, limits]() mutable {
-    Move best_move = search_.start(search_pos, limits);
+  // Before the thread exists, so a "stop" or "ponderhit" sent right after this
+  // command cannot be overwritten by the search starting up.
+  search_.prepare(ponder);
+  hold_best_move_ = infinite || ponder;
 
-    int eval = search_.getScore(search_pos);
-    std::vector<Move> pv = search_.getPV(search_pos);
+  search_thread_ = std::thread([this, position = position_, limits = std::move(limits)]() mutable {
+    const Move best_move = search_.start(position, limits);
+    const std::vector<Move> pv = search_.getPV(position);
 
-    constexpr int kScoreMate = 32000;
-    constexpr int kMaxDepth = 64;
-    constexpr int kMateThreshold = kScoreMate - kMaxDepth;
-
-    if (eval >= kMateThreshold) {
-      int mate_in = (kScoreMate - eval + 1) / 2;
-      std::cout << "info score mate " << mate_in;
-    } else if (eval <= -kMateThreshold) {
-      int mate_in = (kScoreMate + eval + 1) / 2;
-      std::cout << "info score mate -" << mate_in;
-    } else {
-      std::cout << "info score cp " << eval;
+    // In these modes the GUI decides when the search is over, even if the engine
+    // has run out of things to look at.
+    {
+      std::unique_lock<std::mutex> lock(hold_mutex_);
+      hold_changed_.wait(lock, [this] { return !hold_best_move_; });
     }
 
-    std::cout << " nodes " << search_.nodesSearched();
-
-    if (!pv.empty()) {
-      std::cout << " pv";
-      for (const Move move : pv) {
-        std::cout << " " << toUci(move);
-      }
+    std::string reply = "bestmove " + toUci(best_move);
+    if (pv.size() > 1 && pv[0] == best_move) {
+      reply += " ponder " + toUci(pv[1]);
     }
-    std::cout << std::endl;
-
-    if (best_move != kNullMove) {
-      std::cout << "bestmove " << toUci(best_move) << std::endl;
-    } else {
-      std::cout << "bestmove 0000" << std::endl;
-    }
+    send(reply);
   });
 }
 
-void Uci::handleStop() {
-  search_.stop();
-  waitForSearch();
-}
-
 void Uci::handleSetOption(std::istringstream& iss) {
+  // Options replace the hash table or the network, which a search would be using.
+  waitForSearch();
+
   std::string token;
   std::string name;
   std::string value;
@@ -349,20 +314,24 @@ void Uci::handleSetOption(std::istringstream& iss) {
     if (mb < 1) mb = 1;
     if (mb > 4096) mb = 4096;
     search_.resizeTT(static_cast<std::size_t>(mb));
-    std::cout << "info string Hash set to " << mb << " MB" << std::endl;
+    send("info string Hash set to " + std::to_string(mb) + " MB");
   } else if (name == "UseNNUE") {
     std::string lower = value;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
     const bool enable = (lower == "true" || lower == "1" || lower == "yes" || lower == "on");
     nnue::setEnabled(enable);
-    std::cout << "info string NNUE " << (enable ? "enabled" : "disabled") << std::endl;
+    if (enable && !nnue::isLoaded()) {
+      send("info string NNUE has no network loaded; set NNUEFile first");
+    } else {
+      send(std::string("info string NNUE ") + (enable ? "enabled" : "disabled"));
+    }
   } else if (name == "NNUEFile") {
     if (!value.empty()) {
       if (nnue::load(value)) {
         nnue::setEnabled(true);
-        std::cout << "info string NNUE loaded " << value << std::endl;
+        send("info string NNUE loaded " + value);
       } else {
-        std::cout << "info string NNUE load failed " << value << std::endl;
+        send("info string NNUE load failed " + value);
       }
     }
   }

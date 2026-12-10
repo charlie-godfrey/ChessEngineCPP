@@ -116,6 +116,12 @@ target_link_libraries(aurora_zobrist_tests PRIVATE aurora_engine)
 add_executable(aurora_search_tests tests/search_tests.cpp)
 target_link_libraries(aurora_search_tests PRIVATE aurora_engine)
 
+add_executable(aurora_eval_tests tests/eval_tests.cpp)
+target_link_libraries(aurora_eval_tests PRIVATE aurora_engine)
+
+add_executable(aurora_uci_tests tests/uci_tests.cpp)
+target_link_libraries(aurora_uci_tests PRIVATE aurora_engine)
+
 enable_testing()
 add_test(NAME aurora_tests COMMAND aurora_tests)
 add_test(NAME aurora_bb_tests COMMAND aurora_bb_tests)
@@ -127,3 +133,5 @@ add_test(NAME aurora_movegen_tests COMMAND aurora_movegen_tests)
 add_test(NAME aurora_legal_tests COMMAND aurora_legal_tests)
 add_test(NAME aurora_zobrist_tests COMMAND aurora_zobrist_tests)
 add_test(NAME aurora_search_tests COMMAND aurora_search_tests)
+add_test(NAME aurora_eval_tests COMMAND aurora_eval_tests)
+add_test(NAME aurora_uci_tests COMMAND aurora_uci_tests)

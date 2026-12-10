@@ -1,0 +1,196 @@
+#include "uci.h"
+#include "check.h"
+
+#include <chrono>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+// Drives the engine the way a GUI would. Output may only be read while no search
+// is running, so every helper ends with "stop" unless the search has finished.
+struct Session {
+  std::istringstream in;
+  std::ostringstream out;
+  aurora::Uci uci{in, out};
+
+  void send(const std::string& line) { uci.handleCommand(line); }
+
+  std::string stopAndRead() {
+    send("stop");
+    std::string text = out.str();
+    out.str("");
+    return text;
+  }
+};
+
+bool contains(const std::string& text, const std::string& part) {
+  return text.find(part) != std::string::npos;
+}
+
+int count(const std::string& text, const std::string& part) {
+  int n = 0;
+  for (std::size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++n;
+  return n;
+}
+
+std::string bestMove(const std::string& text) {
+  const std::size_t at = text.find("bestmove ");
+  CHECK(at != std::string::npos);
+  std::istringstream rest(text.substr(at + 9));
+  std::string move;
+  rest >> move;
+  return move;
+}
+
+void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+int msSince(Clock::time_point start) {
+  return static_cast<int>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+}
+
+void test_immediate_stop_is_not_lost() {
+  Session session;
+  const auto start = Clock::now();
+  for (int i = 0; i < 50; ++i) {
+    session.send("go infinite");
+    CHECK(count(session.stopAndRead(), "bestmove ") == 1);
+  }
+  CHECK(msSince(start) < 10000);
+  std::cout << "[OK] Immediate stop ends an infinite search\n";
+}
+
+void test_isready_does_not_stop_the_search() {
+  Session session;
+  session.send("go infinite");
+  session.send("isready");
+  sleepMs(100);
+  session.send("isready");
+  const std::string text = session.stopAndRead();
+  CHECK(count(text, "readyok") == 2);
+  CHECK(text.rfind("readyok") < text.find("bestmove"));
+  std::cout << "[OK] isready is answered during a search\n";
+}
+
+void test_infinite_waits_for_stop() {
+  // Mate in one: the search itself finishes almost at once.
+  Session session;
+  session.send("position fen 6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1");
+  session.send("go infinite");
+  sleepMs(300);
+  session.send("isready");
+  const std::string text = session.stopAndRead();
+  CHECK(text.find("readyok") < text.find("bestmove"));
+  CHECK(bestMove(text) == "a1a8");
+  CHECK(contains(text, "score mate 1 "));
+  std::cout << "[OK] Infinite search holds bestmove until stop\n";
+}
+
+void test_ponder() {
+  Session session;
+  session.send("go ponder wtime 600 btime 600");
+  sleepMs(300);  // Longer than the engine would think on this clock.
+  session.send("isready");
+  session.send("ponderhit");
+  sleepMs(1000);
+  const std::string text = session.stopAndRead();
+  CHECK(text.find("readyok") < text.find("bestmove"));
+  CHECK(count(text, "bestmove ") == 1);
+  std::cout << "[OK] Pondering starts the clock at ponderhit\n";
+}
+
+void test_go_limits() {
+  Session session;
+  session.send("go nodes 50000");
+  sleepMs(1500);
+  std::string text = session.stopAndRead();
+  CHECK(contains(text, "info depth 7 "));  // The old fallback stopped at 6.
+  CHECK(count(text, "bestmove ") == 1);
+
+  session.send("position startpos");
+  session.send("go depth 3 searchmoves a2a3 h2h3");
+  sleepMs(300);
+  const std::string move = bestMove(session.stopAndRead());
+  CHECK(move == "a2a3" || move == "h2h3");
+
+  session.send("position fen kbK5/pp6/1P6/8/8/8/8/R7 w - - 0 1");
+  session.send("go mate 2");
+  sleepMs(1000);
+  text = session.stopAndRead();
+  CHECK(contains(text, "score mate 2 "));
+  CHECK(bestMove(text) == "a1a6");
+  std::cout << "[OK] go nodes, searchmoves and mate\n";
+}
+
+void test_info_lines() {
+  Session session;
+  session.send("go depth 5");
+  sleepMs(500);
+  const std::string text = session.stopAndRead();
+  CHECK(count(text, "info depth ") == 5);
+  for (const char* field : {" score cp ", " nodes ", " nps ", " time ", " pv "}) {
+    CHECK(count(text, field) == 5);
+  }
+  std::cout << "[OK] One info line per iteration\n";
+}
+
+void test_bad_positions() {
+  Session session;
+  // The last good position stays in place: white to move has 20 legal moves.
+  for (const char* fen : {"8/8/8/8/8/8/8/8 w - - 0 1",
+                          "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR x KQkq - 0 1",
+                          "nonsense"}) {
+    session.send(std::string("position fen ") + fen);
+    session.send("go depth 1 searchmoves e2e4");
+    CHECK(bestMove(session.stopAndRead()) == "e2e4");
+  }
+
+  // e7e6 is applied to the position after e2e4 only if the illegal move is not
+  // skipped over: here everything from it on must be ignored.
+  session.send("position startpos moves e2e4 e2e4 e7e5");
+  session.send("go depth 1 searchmoves e7e5");
+  const std::string text = session.stopAndRead();
+  CHECK(contains(text, "Illegal move e2e4"));
+  CHECK(bestMove(text) == "e7e5");
+
+  // No legal moves at all.
+  session.send("position fen 8/8/8/8/8/3k4/3p4/3K4 w - - 0 1");
+  session.send("go depth 3");
+  CHECK(bestMove(session.stopAndRead()) == "0000");
+  std::cout << "[OK] Bad positions and moves are contained\n";
+}
+
+void test_options_during_search() {
+  Session session;
+  session.send("go infinite");
+  sleepMs(50);
+  session.send("setoption name Hash value 1");
+  session.send("go infinite");
+  sleepMs(50);
+  session.send("setoption name NNUEFile value /does/not/exist");
+  const std::string text = session.stopAndRead();
+  CHECK(text.find("bestmove") < text.find("Hash set to 1 MB"));
+  CHECK(contains(text, "NNUE load failed"));
+  std::cout << "[OK] setoption waits for the search to end\n";
+}
+
+}  // namespace
+
+int main() {
+  test_immediate_stop_is_not_lost();
+  test_isready_does_not_stop_the_search();
+  test_infinite_waits_for_stop();
+  test_ponder();
+  test_go_limits();
+  test_info_lines();
+  test_bad_positions();
+  test_options_during_search();
+  std::cout << "\nAll UCI tests passed!\n";
+  return 0;
+}

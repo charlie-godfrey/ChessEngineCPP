@@ -55,20 +55,18 @@ void doMove(Position& position, Move move, Undo& undo) {
   const Square to = to_square(move);
   const MoveFlags flags = move_flags(move);
   const Color us = position.side_to_move_;
-  const Color them = opposite(us);
   const Piece moving = position.piece_on(from);
   const bool is_pawn = piece_type_of(moving) == PieceType::Pawn;
   const PieceType promotion = promotion_piece(move);
   const Piece placed = promotion != PieceType::None ? make_piece(us, promotion) : moving;
 
-  if (any_flag(flags, MoveFlags::EnPassant)) {
-    undo.captured = make_piece(them, PieceType::Pawn);
-    undo.captured_square =
-        static_cast<Square>(square_index(to) + (us == Color::White ? -8 : 8));
-  } else {
-    undo.captured = position.piece_on(to);
-    undo.captured_square = undo.captured == Piece::None ? Square::None : to;
-  }
+  // Where a captured piece would stand: the target square, except en passant.
+  const Square captured_square =
+      any_flag(flags, MoveFlags::EnPassant)
+          ? static_cast<Square>(square_index(to) + (us == Color::White ? -8 : 8))
+          : to;
+  undo.captured = position.piece_on(captured_square);
+  undo.captured_square = captured_square;
   undo.castling_rights = position.castling_rights_;
   undo.ep_square = position.ep_square_;
   undo.halfmove_clock = position.halfmove_clock_;
@@ -84,9 +82,9 @@ void doMove(Position& position, Move move, Undo& undo) {
   }
 
   if (undo.captured != Piece::None) {
-    position.remove_piece(undo.captured_square);
-    key ^= piece_key(undo.captured, undo.captured_square);
-    delta.remove(undo.captured, undo.captured_square);
+    position.remove_piece(captured_square);
+    key ^= piece_key(undo.captured, captured_square);
+    delta.remove(undo.captured, captured_square);
   }
 
   position.remove_piece(from);
@@ -122,7 +120,7 @@ void doMove(Position& position, Move move, Undo& undo) {
   if (us == Color::Black) {
     ++position.fullmove_number_;
   }
-  position.side_to_move_ = them;
+  position.side_to_move_ = opposite(us);
   position.key_ = key;
 
   undo.nnue_pushed = nnue::enabled();

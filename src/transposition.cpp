@@ -2,9 +2,16 @@
 
 #include <algorithm>
 #include <climits>
-#include <cstring>
 
 namespace aurora {
+
+namespace {
+
+constexpr std::uint32_t high_half(ZobristKey key) {
+  return static_cast<std::uint32_t>(key >> 32);
+}
+
+}  // namespace
 
 TranspositionTable::TranspositionTable() {
   resize(64);
@@ -13,96 +20,88 @@ TranspositionTable::TranspositionTable() {
 TranspositionTable::~TranspositionTable() = default;
 
 void TranspositionTable::resize(std::size_t mb) {
-  std::size_t bytes = mb * 1024ULL * 1024ULL;
-  std::size_t bucket_count = bytes / sizeof(Bucket);
-  // Round down to power of 2
-  std::size_t n = 1;
-  while (n * 2 <= bucket_count) n *= 2;
-  allocate(n);
-}
-
-void TranspositionTable::allocate(std::size_t num_buckets) {
-  num_buckets_ = num_buckets;
-  index_mask_ = num_buckets_ - 1;
-  buckets_ = std::make_unique<Bucket[]>(num_buckets_);
-  clear();
+  const std::size_t wanted = mb * 1024 * 1024 / sizeof(Bucket);
+  std::size_t buckets = 1;
+  while (buckets * 2 <= wanted) {
+    buckets *= 2;
+  }
+  // Free the old table first so a resize never needs both in memory.
+  buckets_.reset();
+  buckets_ = std::make_unique<Bucket[]>(buckets);
+  num_buckets_ = buckets;
+  index_mask_ = buckets - 1;
+  generation_ = 0;
 }
 
 bool TranspositionTable::probe(ZobristKey key, TTEntry& entry) const {
-  const std::size_t index = key & index_mask_;
-  const Bucket& bucket = buckets_[index];
-
-  for (int i = 0; i < kBucketSize; ++i) {
-    if (bucket.entries[i].key == key && bucket.entries[i].bound != BoundType::None) {
-      entry = bucket.entries[i];
+  const std::uint32_t key_high = high_half(key);
+  for (const Slot& slot : buckets_[key & index_mask_].slots) {
+    if (slot.key_high == key_high && slot.bound() != BoundType::None) {
+      entry = {slot.best_move, slot.score, slot.depth, slot.bound()};
       return true;
     }
   }
   return false;
 }
 
-void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int depth, BoundType bound) {
-  const std::size_t index = key & index_mask_;
-  Bucket& bucket = buckets_[index];
+void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int depth,
+                               BoundType bound) {
+  const std::uint32_t key_high = high_half(key);
+  Slot* target = nullptr;
+  int lowest_value = INT_MAX;
 
-  // Find the best slot to replace
-  int replace_idx = 0;
-  int worst_score = INT32_MAX;
-
-  for (int i = 0; i < kBucketSize; ++i) {
-    TTEntry& e = bucket.entries[i];
-
-    // Same position: only replace if the new entry is at least as deep.
-    // Never let a shallow Exact (e.g. qsearch) wipe a deeper result, and
-    // never replace a stored hash move with a null move.
-    if (e.key == key) {
-      if (bestMove == kNullMove) {
-        bestMove = e.bestMove;
-      }
-      if (depth >= e.depth) {
-        replace_idx = i;
-        worst_score = -1;
-        break;
-      }
-      if (bestMove != kNullMove) {
-        e.bestMove = bestMove;
-      }
-      return;
-    }
-
-    // Empty slot
-    if (e.bound == BoundType::None) {
-      replace_idx = i;
-      worst_score = -1;
+  for (Slot& slot : buckets_[key & index_mask_].slots) {
+    if (slot.bound() == BoundType::None) {
+      target = &slot;
       break;
     }
 
-    // Replacement scoring: prefer replacing old-generation, then lowest depth
-    int replacement_value = static_cast<int>(e.depth) * 4;
-    if (e.generation == generation_) replacement_value += 256;
-    if (e.bound == BoundType::Exact) replacement_value += 128;
+    // Same position: never let a shallower result (such as one from quiescence)
+    // replace a deeper one, or a missing move replace a known one.
+    if (slot.key_high == key_high) {
+      if (bestMove == kNullMove) {
+        bestMove = slot.best_move;
+      }
+      if (depth < slot.depth) {
+        slot.best_move = bestMove;
+        return;
+      }
+      target = &slot;
+      break;
+    }
 
-    if (replacement_value < worst_score) {
-      worst_score = replacement_value;
-      replace_idx = i;
+    // Otherwise evict old entries first, then shallow ones.
+    int value = slot.depth * 4;
+    if (slot.generation() == generation_) value += 256;
+    if (slot.bound() == BoundType::Exact) value += 128;
+    if (value < lowest_value) {
+      lowest_value = value;
+      target = &slot;
     }
   }
 
-  TTEntry& target = bucket.entries[replace_idx];
-  if (bestMove == kNullMove && target.key == key) {
-    bestMove = target.bestMove;
-  }
-  target.key = key;
-  target.bestMove = bestMove;
-  target.score = static_cast<std::int16_t>(std::clamp(score, -32000, 32000));
-  target.depth = static_cast<std::int8_t>(std::clamp(depth, -127, 127));
-  target.bound = bound;
-  target.generation = generation_;
+  target->key_high = key_high;
+  target->best_move = bestMove;
+  target->score = static_cast<std::int16_t>(std::clamp(score, -32000, 32000));
+  target->depth = static_cast<std::int8_t>(std::clamp(depth, -127, 127));
+  target->bound_and_generation =
+      static_cast<std::uint8_t>(static_cast<int>(bound) | (generation_ << 2));
 }
 
 void TranspositionTable::clear() {
-  std::memset(buckets_.get(), 0, num_buckets_ * sizeof(Bucket));
+  std::fill_n(buckets_.get(), num_buckets_, Bucket{});
   generation_ = 0;
+}
+
+int TranspositionTable::hashfull() const {
+  const std::size_t sample = std::min<std::size_t>(num_buckets_, 200);
+  std::size_t used = 0;
+  for (std::size_t i = 0; i < sample; ++i) {
+    for (const Slot& slot : buckets_[i].slots) {
+      used += slot.bound() != BoundType::None && slot.generation() == generation_;
+    }
+  }
+  return static_cast<int>(used * 1000 / (sample * kBucketSize));
 }
 
 }  // namespace aurora

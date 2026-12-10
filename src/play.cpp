@@ -6,6 +6,7 @@
 #include "nnue.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -214,7 +215,6 @@ void PlayMode::makeEngineMove() {
   std::cout << "Engine thinking...\n";
   
   const Color engine_side = position_.side_to_move();
-  constexpr int kMateThreshold = 32000 - 64;
 
   SearchLimits limits;
   limits.max_depth = search_depth_;
@@ -225,12 +225,8 @@ void PlayMode::makeEngineMove() {
 
     std::cout << "  depth " << std::setw(2) << info.depth << "  ";
 
-    if (display_score >= kMateThreshold) {
-      int mate_in = (32000 - display_score + 1) / 2;
-      std::cout << "mate " << mate_in;
-    } else if (display_score <= -kMateThreshold) {
-      int mate_in = (32000 + display_score + 1) / 2;
-      std::cout << "mate -" << mate_in;
+    if (isMateScore(display_score)) {
+      std::cout << "mate " << mateInMoves(display_score);
     } else {
       std::cout << std::fixed << std::setprecision(2)
                 << (display_score > 0 ? "+" : "") << (display_score / 100.0);
@@ -272,12 +268,10 @@ void PlayMode::makeEngineMove() {
   
   std::cout << "Engine plays: " << toUci(best_move) << "\n";
 
-  if (score >= kMateThreshold) {
-    int mate_in = (32000 - score + 1) / 2;
-    std::cout << "Evaluation: mate in " << mate_in << "\n";
-  } else if (score <= -kMateThreshold) {
-    int mate_in = (32000 + score + 1) / 2;
-    std::cout << "Evaluation: mated in " << mate_in << "\n";
+  if (isMateScore(score)) {
+    const int mate_in = mateInMoves(score);
+    std::cout << "Evaluation: " << (mate_in > 0 ? "White" : "Black") << " mates in "
+              << std::abs(mate_in) << "\n";
   } else {
     std::cout << "Evaluation: " << (score > 0 ? "+" : "")
               << std::fixed << std::setprecision(2) << (score / 100.0) << " pawns\n";
@@ -303,6 +297,8 @@ void PlayMode::printGameResult() const {
     }
   } else if (position_.halfmove_clock() >= 100) {
     std::cout << "\n*** Draw by 50-move rule! ***\n";
+  } else if (position_.hasInsufficientMaterial()) {
+    std::cout << "\n*** Draw by insufficient material! ***\n";
   }
 }
 
@@ -316,7 +312,7 @@ bool PlayMode::isGameOver() const {
     return true;
   }
   
-  if (position_.halfmove_clock() >= 100) {
+  if (position_.halfmove_clock() >= 100 || position_.hasInsufficientMaterial()) {
     return true;
   }
   
@@ -327,7 +323,7 @@ void PlayMode::run() {
   std::cout << "=== Aurora Chess Engine - Play Mode ===\n";
   std::cout << "Commands:\n";
   std::cout << "  <move>    - Enter move in UCI notation (e.g., e2e4, e7e5)\n";
-  std::cout << "  depth/d   - Change engine search depth (1-30, default: 8)\n";
+  std::cout << "  depth/d   - Change engine search depth (1-30, default: 14)\n";
   std::cout << "  moves/m   - Show all legal moves\n";
   std::cout << "  quit/q    - Quit game\n";
   std::cout << "  help/h/?  - Show help\n";

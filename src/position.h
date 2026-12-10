@@ -50,9 +50,8 @@ class Position {
   // Plays a legal move that will not be taken back.
   void apply_move(Move move);
 
-  Piece piece_on(Square square) const {
-    return square == Square::None ? Piece::None : piece_on_[square_index(square)];
-  }
+  // `square` must be a real square, not Square::None.
+  Piece piece_on(Square square) const { return piece_on_[square_index(square)]; }
 
   Bitboard pieces(Color color, PieceType type) const {
     return pieces_[static_cast<int>(color)][static_cast<int>(type)];
@@ -101,7 +100,7 @@ class Position {
   void put_piece(Square square, Piece piece) {
     const int color = static_cast<int>(color_of(piece));
     const PieceType type = piece_type_of(piece);
-    const Bitboard mask = square_bb(square);
+    const Bitboard mask = 1ULL << square_index(square);
     piece_on_[square_index(square)] = piece;
     pieces_[color][static_cast<int>(type)] |= mask;
     occ_[color] |= mask;
@@ -113,7 +112,7 @@ class Position {
   void remove_piece(Square square) {
     const Piece piece = piece_on_[square_index(square)];
     const int color = static_cast<int>(color_of(piece));
-    const Bitboard mask = ~square_bb(square);
+    const Bitboard mask = ~(1ULL << square_index(square));
     piece_on_[square_index(square)] = Piece::None;
     pieces_[color][static_cast<int>(piece_type_of(piece))] &= mask;
     occ_[color] &= mask;

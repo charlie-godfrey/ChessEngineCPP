@@ -10,9 +10,11 @@ namespace aurora {
 
 int evaluate(const Position& position);
 const EvalParams& evalParams();
+// Not thread-safe: call it while no other thread is evaluating.
 void setEvalParams(const EvalParams& params);
 
-int calculateGamePhase(const Position& position);
+// 0 with all pieces on the board, rising to 24 in a pawn ending.
+int endgamePhase(const Position& position);
 
 struct EvalContext {
   Bitboard attackedBy[2][7]{};   // [color][pieceType] attack bitboards
