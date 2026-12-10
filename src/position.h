@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bitboard.h"
 #include "move.h"
 #include "nnue.h"
 #include "types.h"
@@ -12,25 +13,41 @@
 namespace aurora {
 
 struct Undo;
-void doMove(class Position& position, Move move, Undo& undo);
-void undoMove(class Position& position, Move move, const Undo& undo);
 
 class Position {
  public:
   Position();
 
   void set_startpos();
+
+  // Returns false and leaves the position untouched if the FEN is malformed or
+  // describes a board the engine cannot search: not exactly one king per side,
+  // pawns on the first or last rank, more than 16 pieces for a side, or the side
+  // that just moved still in check. Castling and en passant rights that the
+  // pieces do not support are dropped rather than rejected.
   bool setFromFEN(std::string_view fen);
   std::string toFEN() const;
 
-  void recomputeOccupancy();
+  // Checks the incremental state against a full recomputation.
   bool verify() const;
 
-  bool isSquareAttacked(Square square, Color byColor) const;
-  Bitboard attackersTo(Square square, Color byColor) const;
-  Bitboard enemyAttackMap(Color enemy, Bitboard occ_without_king) const;
+  bool isSquareAttacked(Square square, Color byColor) const {
+    return isSquareAttacked(square, byColor, occ_all_);
+  }
+  bool isSquareAttacked(Square square, Color byColor, Bitboard occ) const;
+  Bitboard attackersTo(Square square, Color byColor) const {
+    return attackersTo(square, byColor, occ_all_);
+  }
+  // With an explicit occupancy, sliders see that board instead of the real one.
+  Bitboard attackersTo(Square square, Color byColor, Bitboard occ) const;
   bool inCheck(Color color) const;
 
+  // No sequence of legal moves can give mate: bare kings, a single minor piece,
+  // or only bishops that all stand on one square colour.
+  bool hasInsufficientMaterial() const;
+  bool hasNonPawnMaterial(Color color) const;
+
+  // Plays a legal move that will not be taken back.
   void apply_move(Move move);
 
   Piece piece_on(Square square) const {
@@ -48,12 +65,14 @@ class Position {
   std::uint8_t castling_rights() const { return castling_rights_; }
   Square ep_square() const { return ep_square_; }
   int halfmove_clock() const { return halfmove_clock_; }
-  int ply() const { return ply_; }
+  int fullmove_number() const { return fullmove_number_; }
+  // Moves played since the last null move or FEN; bounds repetition checks.
+  int plies_since_null() const { return plies_since_null_; }
 
   ZobristKey key() const { return key_; }
   Square king_square(Color color) const { return king_sq_[static_cast<int>(color)]; }
-  nnue::NnueState& nnue_state() { return nnue_state_; }
-  const nnue::NnueState& nnue_state() const { return nnue_state_; }
+  // Cached accumulators: filling them in does not change the position.
+  nnue::NnueState& nnue_state() const { return nnue_state_; }
 
  private:
   static constexpr std::size_t kColors = 2;
@@ -70,19 +89,43 @@ class Position {
   std::uint8_t castling_rights_ = 0;
   Square ep_square_ = Square::None;
   int halfmove_clock_ = 0;
-  int ply_ = 1;
+  int fullmove_number_ = 1;
+  int plies_since_null_ = 0;
   ZobristKey key_ = 0;
-  nnue::NnueState nnue_state_{};
+  mutable nnue::NnueState nnue_state_{};
 
   void clear();
-  void put_piece(Square square, Piece piece);
-  void remove_piece_at(Square square);
-  void add_piece_at(Square square, Piece piece);
+  bool parseFEN(std::string_view fen);
+
+  // Both require a valid square, and respectively an empty and an occupied one.
+  void put_piece(Square square, Piece piece) {
+    const int color = static_cast<int>(color_of(piece));
+    const PieceType type = piece_type_of(piece);
+    const Bitboard mask = square_bb(square);
+    piece_on_[square_index(square)] = piece;
+    pieces_[color][static_cast<int>(type)] |= mask;
+    occ_[color] |= mask;
+    occ_all_ |= mask;
+    if (type == PieceType::King) {
+      king_sq_[color] = square;
+    }
+  }
+  void remove_piece(Square square) {
+    const Piece piece = piece_on_[square_index(square)];
+    const int color = static_cast<int>(color_of(piece));
+    const Bitboard mask = ~square_bb(square);
+    piece_on_[square_index(square)] = Piece::None;
+    pieces_[color][static_cast<int>(piece_type_of(piece))] &= mask;
+    occ_[color] &= mask;
+    occ_all_ &= mask;
+  }
+
   ZobristKey compute_key() const;
 
   friend void doMove(Position& position, Move move, Undo& undo);
   friend void undoMove(Position& position, Move move, const Undo& undo);
-  friend class Search;  // Allow Search to access private members for null move pruning
+  friend void doNullMove(Position& position, Undo& undo);
+  friend void undoNullMove(Position& position, const Undo& undo);
 };
 
 }  // namespace aurora

@@ -205,8 +205,7 @@ bool PlayMode::handleUserMove(const std::string& move_str) {
   }
   
   // Make the move
-  Undo undo;
-  doMove(position_, matched_move, undo);
+  position_.apply_move(matched_move);
   game_keys_.push_back(position_.key());
   return false;
 }
@@ -268,8 +267,7 @@ void PlayMode::makeEngineMove() {
     score = -score;
   }
 
-  Undo undo;
-  doMove(position_, best_move, undo);
+  position_.apply_move(best_move);
   game_keys_.push_back(position_.key());
   
   std::cout << "Engine plays: " << toUci(best_move) << "\n";

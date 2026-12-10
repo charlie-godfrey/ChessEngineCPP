@@ -5,8 +5,8 @@
 #include "magic.h"
 #include "makemove.h"
 
-#include <cassert>
 #include <string>
+#include <utility>
 
 namespace aurora {
 
@@ -84,6 +84,9 @@ bool parse_int(std::string_view text, int& out) {
       return false;
     }
     value = value * 10 + (c - '0');
+    if (value > 100000) {
+      return false;  // Not a plausible move counter, and would overflow.
+    }
   }
   out = value;
   return true;
@@ -110,65 +113,10 @@ void Position::clear() {
   castling_rights_ = 0;
   ep_square_ = Square::None;
   halfmove_clock_ = 0;
-  ply_ = 1;
+  fullmove_number_ = 1;
+  plies_since_null_ = 0;
   key_ = 0;
-  nnue::invalidate(nnue_state_);
-}
-
-void Position::put_piece(Square square, Piece piece) {
-  const int sq = square_index(square);
-  piece_on_[sq] = piece;
-
-  if (piece == Piece::None) {
-    return;
-  }
-
-  const Color color = color_of(piece);
-  const PieceType type = piece_type_of(piece);
-  if (color == Color::None || type == PieceType::None) {
-    return;
-  }
-
-  pieces_[static_cast<int>(color)][static_cast<int>(type)] |= square_bb(square);
-  if (type == PieceType::King) {
-    king_sq_[static_cast<int>(color)] = square;
-  }
-}
-
-void Position::remove_piece_at(Square square) {
-  const int sq = square_index(square);
-  const Piece piece = piece_on_[sq];
-  if (piece == Piece::None) {
-    return;
-  }
-
-  const Color color = color_of(piece);
-  const PieceType type = piece_type_of(piece);
-  if (color != Color::None && type != PieceType::None) {
-    pieces_[static_cast<int>(color)][static_cast<int>(type)] &= ~square_bb(square);
-  }
-  piece_on_[sq] = Piece::None;
-  if (type == PieceType::King && color != Color::None) {
-    king_sq_[static_cast<int>(color)] = Square::None;
-  }
-}
-
-void Position::add_piece_at(Square square, Piece piece) {
-  const int sq = square_index(square);
-  piece_on_[sq] = piece;
-
-  if (piece == Piece::None) {
-    return;
-  }
-
-  const Color color = color_of(piece);
-  const PieceType type = piece_type_of(piece);
-  if (color != Color::None && type != PieceType::None) {
-    pieces_[static_cast<int>(color)][static_cast<int>(type)] |= square_bb(square);
-  }
-  if (type == PieceType::King && color != Color::None) {
-    king_sq_[static_cast<int>(color)] = square;
-  }
+  nnue::reset(nnue_state_);
 }
 
 void Position::set_startpos() {
@@ -181,6 +129,16 @@ bool Position::setFromFEN(std::string_view fen) {
     return true;
   }
 
+  // Parse into a copy so a bad FEN cannot leave this position half-built.
+  Position parsed = *this;
+  if (!parsed.parseFEN(fen)) {
+    return false;
+  }
+  *this = std::move(parsed);
+  return true;
+}
+
+bool Position::parseFEN(std::string_view fen) {
   clear();
 
   std::string_view fields[6]{};
@@ -262,11 +220,10 @@ bool Position::setFromFEN(std::string_view fen) {
     if (fields[3].size() != 2) {
       return false;
     }
-    const Square ep = square_from_chars(fields[3][0], fields[3][1]);
-    if (ep == Square::None) {
+    ep_square_ = square_from_chars(fields[3][0], fields[3][1]);
+    if (ep_square_ == Square::None) {
       return false;
     }
-    ep_square_ = ep;
   }
 
   if (count >= 5) {
@@ -276,14 +233,52 @@ bool Position::setFromFEN(std::string_view fen) {
   }
 
   if (count >= 6) {
-    if (!parse_int(fields[5], ply_)) {
+    if (!parse_int(fields[5], fullmove_number_)) {
       return false;
     }
   }
 
-  recomputeOccupancy();
+  // The move generator relies on these holding.
+  for (const Color color : {Color::White, Color::Black}) {
+    if (popcount(pieces(color, PieceType::King)) != 1 || popcount(occ(color)) > 16) {
+      return false;
+    }
+    if (pieces(color, PieceType::Pawn) & (Rank1Mask | Rank8Mask)) {
+      return false;
+    }
+  }
+  if (inCheck(opposite(side_to_move_))) {
+    return false;
+  }
+
+  // Drop castling rights whose king or rook is not at home.
+  const auto keep_right = [this](std::uint8_t right, Square king, Square rook, Color color) {
+    if (piece_on(king) != make_piece(color, PieceType::King) ||
+        piece_on(rook) != make_piece(color, PieceType::Rook)) {
+      castling_rights_ &= static_cast<std::uint8_t>(~right);
+    }
+  };
+  keep_right(1, Square::E1, Square::H1, Color::White);
+  keep_right(2, Square::E1, Square::A1, Color::White);
+  keep_right(4, Square::E8, Square::H8, Color::Black);
+  keep_right(8, Square::E8, Square::A8, Color::Black);
+
+  // Drop the en passant square unless a pawn really could have just passed it.
+  if (ep_square_ != Square::None) {
+    const bool white_to_move = side_to_move_ == Color::White;
+    const int forward = white_to_move ? 8 : -8;
+    const bool right_rank =
+        rank_of(ep_square_) == (white_to_move ? Rank::Rank6 : Rank::Rank3);
+    const int ep = square_index(ep_square_);
+    if (!right_rank || piece_on(ep_square_) != Piece::None ||
+        piece_on(static_cast<Square>(ep + forward)) != Piece::None ||
+        piece_on(static_cast<Square>(ep - forward)) !=
+            make_piece(opposite(side_to_move_), PieceType::Pawn)) {
+      ep_square_ = Square::None;
+    }
+  }
+
   key_ = compute_key();
-  nnue::invalidate(nnue_state_);
   return true;
 }
 
@@ -338,21 +333,9 @@ std::string Position::toFEN() const {
   out.push_back(' ');
   out += std::to_string(halfmove_clock_);
   out.push_back(' ');
-  out += std::to_string(ply_);
+  out += std::to_string(fullmove_number_);
 
   return out;
-}
-
-void Position::recomputeOccupancy() {
-  occ_.fill(0);
-  for (int color = 0; color < 2; ++color) {
-    Bitboard occ = 0;
-    for (int type = 0; type < 6; ++type) {
-      occ |= pieces_[color][type];
-    }
-    occ_[color] = occ;
-  }
-  occ_all_ = occ_[0] | occ_[1];
 }
 
 ZobristKey Position::compute_key() const {
@@ -420,6 +403,12 @@ bool Position::verify() const {
     }
   }
 
+  for (int color = 0; color < 2; ++color) {
+    if (pieces_[color][static_cast<int>(PieceType::King)] != square_bb(king_sq_[color])) {
+      return false;
+    }
+  }
+
   if (compute_key() != key_) {
     return false;
   }
@@ -427,127 +416,48 @@ bool Position::verify() const {
   return true;
 }
 
-bool Position::isSquareAttacked(Square square, Color byColor) const {
-  if (square == Square::None || byColor == Color::None) {
+bool Position::isSquareAttacked(Square square, Color byColor, Bitboard occ) const {
+  const int sq = square_index(square);
+  const auto& by = pieces_[static_cast<int>(byColor)];
+  const Bitboard queens = by[static_cast<int>(PieceType::Queen)];
+  return (attacks::KnightAtt[sq] & by[static_cast<int>(PieceType::Knight)]) ||
+         (attacks::PawnAtt[static_cast<int>(opposite(byColor))][sq] &
+          by[static_cast<int>(PieceType::Pawn)]) ||
+         (attacks::KingAtt[sq] & by[static_cast<int>(PieceType::King)]) ||
+         (magic::bishopAttacks(sq, occ) & (by[static_cast<int>(PieceType::Bishop)] | queens)) ||
+         (magic::rookAttacks(sq, occ) & (by[static_cast<int>(PieceType::Rook)] | queens));
+}
+
+Bitboard Position::attackersTo(Square square, Color byColor, Bitboard occ) const {
+  const int sq = square_index(square);
+  const auto& by = pieces_[static_cast<int>(byColor)];
+  const Bitboard queens = by[static_cast<int>(PieceType::Queen)];
+  return (attacks::KnightAtt[sq] & by[static_cast<int>(PieceType::Knight)]) |
+         (attacks::PawnAtt[static_cast<int>(opposite(byColor))][sq] &
+          by[static_cast<int>(PieceType::Pawn)]) |
+         (attacks::KingAtt[sq] & by[static_cast<int>(PieceType::King)]) |
+         (magic::bishopAttacks(sq, occ) & (by[static_cast<int>(PieceType::Bishop)] | queens)) |
+         (magic::rookAttacks(sq, occ) & (by[static_cast<int>(PieceType::Rook)] | queens));
+}
+
+bool Position::hasInsufficientMaterial() const {
+  const auto both = [this](PieceType type) {
+    return pieces(Color::White, type) | pieces(Color::Black, type);
+  };
+  if (both(PieceType::Pawn) | both(PieceType::Rook) | both(PieceType::Queen)) {
     return false;
   }
-
-  const int sq = square_index(square);
-  const Bitboard occ = occ_all_;
-
-  const Bitboard knights = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::Knight)];
-  if (attacks::KnightAtt[sq] & knights) {
+  const Bitboard knights = both(PieceType::Knight);
+  const Bitboard bishops = both(PieceType::Bishop);
+  if (popcount(knights | bishops) <= 1) {
     return true;
   }
-
-  const Bitboard kings = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::King)];
-  if (attacks::KingAtt[sq] & kings) {
-    return true;
-  }
-
-  const Bitboard bishops = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::Bishop)];
-  const Bitboard rooks = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::Rook)];
-  const Bitboard queens = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::Queen)];
-
-  if (magic::bishopAttacks(sq, occ) & (bishops | queens)) {
-    return true;
-  }
-  if (magic::rookAttacks(sq, occ) & (rooks | queens)) {
-    return true;
-  }
-
-  const Bitboard pawns = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::Pawn)];
-  const Bitboard target = square_bb(square);
-  Bitboard pawn_attackers = 0;
-  if (byColor == Color::White) {
-    pawn_attackers = shift_south_east(target) | shift_south_west(target);
-  } else {
-    pawn_attackers = shift_north_east(target) | shift_north_west(target);
-  }
-  return (pawn_attackers & pawns) != 0;
+  constexpr Bitboard kLightSquares = 0x55AA55AA55AA55AAULL;
+  return !knights && (!(bishops & kLightSquares) || !(bishops & ~kLightSquares));
 }
 
-Bitboard Position::attackersTo(Square square, Color byColor) const {
-  if (square == Square::None || byColor == Color::None) {
-    return 0;
-  }
-
-  const int sq = square_index(square);
-  const Bitboard occ = occ_all_;
-
-  Bitboard attackers = 0;
-
-  const Bitboard knights = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::Knight)];
-  attackers |= attacks::KnightAtt[sq] & knights;
-
-  const Bitboard kings = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::King)];
-  attackers |= attacks::KingAtt[sq] & kings;
-
-  const Bitboard bishops = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::Bishop)];
-  const Bitboard rooks = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::Rook)];
-  const Bitboard queens = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::Queen)];
-
-  attackers |= magic::bishopAttacks(sq, occ) & (bishops | queens);
-  attackers |= magic::rookAttacks(sq, occ) & (rooks | queens);
-
-  const Bitboard pawns = pieces_[static_cast<int>(byColor)][static_cast<int>(PieceType::Pawn)];
-  const Bitboard target = square_bb(square);
-  Bitboard pawn_attackers = 0;
-  if (byColor == Color::White) {
-    pawn_attackers = shift_south_east(target) | shift_south_west(target);
-  } else {
-    pawn_attackers = shift_north_east(target) | shift_north_west(target);
-  }
-  attackers |= pawn_attackers & pawns;
-
-  return attackers;
-}
-
-Bitboard Position::enemyAttackMap(Color enemy, Bitboard occ_without_king) const {
-  if (enemy == Color::None) {
-    return 0;
-  }
-
-  Bitboard attacks = 0;
-  const int enemy_idx = static_cast<int>(enemy);
-
-  Bitboard pawns = pieces_[enemy_idx][static_cast<int>(PieceType::Pawn)];
-  while (pawns) {
-    const int sq = pop_lsb(pawns);
-    attacks |= attacks::PawnAtt[enemy_idx][sq];
-  }
-
-  Bitboard knights = pieces_[enemy_idx][static_cast<int>(PieceType::Knight)];
-  while (knights) {
-    const int sq = pop_lsb(knights);
-    attacks |= attacks::KnightAtt[sq];
-  }
-
-  Bitboard bishops = pieces_[enemy_idx][static_cast<int>(PieceType::Bishop)];
-  while (bishops) {
-    const int sq = pop_lsb(bishops);
-    attacks |= magic::bishopAttacks(sq, occ_without_king);
-  }
-
-  Bitboard rooks = pieces_[enemy_idx][static_cast<int>(PieceType::Rook)];
-  while (rooks) {
-    const int sq = pop_lsb(rooks);
-    attacks |= magic::rookAttacks(sq, occ_without_king);
-  }
-
-  Bitboard queens = pieces_[enemy_idx][static_cast<int>(PieceType::Queen)];
-  while (queens) {
-    const int sq = pop_lsb(queens);
-    attacks |= magic::queenAttacks(sq, occ_without_king);
-  }
-
-  Bitboard kings = pieces_[enemy_idx][static_cast<int>(PieceType::King)];
-  while (kings) {
-    const int sq = pop_lsb(kings);
-    attacks |= attacks::KingAtt[sq];
-  }
-
-  return attacks;
+bool Position::hasNonPawnMaterial(Color color) const {
+  return (occ(color) & ~pieces(color, PieceType::Pawn) & ~pieces(color, PieceType::King)) != 0;
 }
 
 bool Position::inCheck(Color color) const {
@@ -566,6 +476,8 @@ bool Position::inCheck(Color color) const {
 void Position::apply_move(Move move) {
   Undo undo{};
   doMove(*this, move, undo);
+  // Nothing will be undone past this point, so drop the old accumulators.
+  nnue::reset(nnue_state_);
 }
 
 }  // namespace aurora

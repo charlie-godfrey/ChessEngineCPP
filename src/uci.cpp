@@ -210,8 +210,7 @@ void Uci::handlePosition(std::istringstream& iss) {
       }
 
       if (matched_move != kNullMove) {
-        Undo undo;
-        doMove(position_, matched_move, undo);
+        position_.apply_move(matched_move);
         game_keys_.push_back(position_.key());
       } else {
         if (debug_) {

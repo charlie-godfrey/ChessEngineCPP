@@ -564,21 +564,9 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   // Null Move Pruning
   // Conditions: not in check, not endgame (zugzwang risk), sufficient depth, not PV node
   if (!in_check && !isEndgame(position) && depth >= 3 && !pv_node && legal_moves.size() > 0) {
-    // Make null move: flip side, update key, clear EP
-    const ZobristKey original_key = position.key();
-    const Square original_ep = position.ep_square();
-    const Color original_side = position.side_to_move();
-    
-    // Flip side to move
-    position.side_to_move_ = opposite(original_side);
-    position.key_ ^= zobrist::side;
-    
-    // Clear EP square if exists
-    if (original_ep != Square::None) {
-      position.key_ ^= zobrist::ep_file[file_index(file_of(original_ep))];
-      position.ep_square_ = Square::None;
-    }
-    
+    Undo null_undo;
+    doNullMove(position, null_undo);
+
     // Search with reduced depth (depth - 1 - R)
     // Dynamic reduction: R = 3 + (depth > 6 ? 1 : 0)
     // Deeper searches can use larger reductions safely
@@ -588,11 +576,8 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     const int null_depth = std::max(1, depth - 1 - null_reduction);
       const int null_score = -negamax(position, null_depth, -beta, -beta + 1, ply + 1, position_history);
     
-    // Undo null move
-    position.side_to_move_ = original_side;
-    position.key_ = original_key;
-    position.ep_square_ = original_ep;
-    
+    undoNullMove(position, null_undo);
+
     if (null_score >= beta) {
       position_history.pop_back();
       return null_score;
