@@ -11,6 +11,7 @@ src/data/
 
 # Tuner output
 tuning_report*.json
+tuning_result*.json
 
 # Editors
 .cursor/
