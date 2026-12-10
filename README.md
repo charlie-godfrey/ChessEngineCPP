@@ -1,8 +1,9 @@
 # Aurora Chess Engine (C++20)
 
 A UCI chess engine in C++20: magic-bitboard move generation, a principal variation
-search with the usual pruning and extensions, a hand-crafted evaluation and an
-optional NNUE evaluation, plus the tools to tune and train both.
+search with the usual pruning and extensions, and an NNUE evaluation whose network
+(`networks/aurora.nnue`) is built in. A hand-crafted evaluation is also available.
+The tools to tune and [train](tools/nnue/README.md) both are included.
 
 ## Build (Linux: clang/gcc)
 
@@ -73,8 +74,8 @@ Run (PowerShell):
 | --- | --- | --- |
 | `Hash` | 64 | Hash table size in MB |
 | `Ponder` | false | Tells the GUI the engine can think on the opponent's time |
-| `NNUEFile` | | Network to load; a successful load also turns NNUE on |
-| `UseNNUE` | false | Switch between NNUE and the hand-crafted evaluation |
+| `UseNNUE` | true | Use the neural network rather than the hand-crafted evaluation |
+| `NNUEFile` | `<empty>` | Use this network instead of the built-in one |
 
 ## Tests
 

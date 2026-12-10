@@ -24,7 +24,6 @@ class PlayMode {
   Search search_;
   int search_depth_ = 14;
   bool user_plays_white_ = true;
-  std::string nnue_path_;
   std::vector<ZobristKey> game_keys_;
 };
 

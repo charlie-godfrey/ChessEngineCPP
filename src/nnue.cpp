@@ -9,6 +9,8 @@
 #include <fstream>
 #include <istream>
 #include <memory>
+#include <sstream>
+#include <utility>
 
 namespace aurora::nnue {
 
@@ -139,6 +141,16 @@ bool within(const std::int16_t* values, std::size_t count, int limit) {
 
 namespace detail {
 bool g_active = false;
+
+// Generated from networks/aurora.nnue by cmake/embed.cmake.
+extern const unsigned char kDefaultNetwork[];
+extern const std::size_t kDefaultNetworkSize;
+}
+
+bool loadDefault() {
+  std::istringstream in(std::string(reinterpret_cast<const char*>(detail::kDefaultNetwork),
+                                    detail::kDefaultNetworkSize));
+  return load(in);
 }
 
 bool load(const std::string& path) {

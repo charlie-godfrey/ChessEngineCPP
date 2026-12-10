@@ -1,6 +1,7 @@
 // Searches a fixed set of positions to a fixed depth. The total node count only
 // changes when search or evaluation behaviour does, so it works as a signature:
 // a pure refactor or speed-up must leave it the same.
+#include "nnue.h"
 #include "position.h"
 #include "search.h"
 
@@ -58,6 +59,12 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+
+  if (!aurora::nnue::loadDefault()) {
+    std::cerr << "The built-in network does not load\n";
+    return 1;
+  }
+  aurora::nnue::setEnabled(true);
 
   aurora::Search search;
   std::uint64_t total_nodes = 0;

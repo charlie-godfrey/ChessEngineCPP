@@ -57,6 +57,8 @@ Uci::Uci() : Uci(std::cin, std::cout) {}
 
 Uci::Uci(std::istream& in, std::ostream& out) : in_(in), out_(out) {
   game_keys_.push_back(position_.key());
+  nnue::loadDefault();
+  nnue::setEnabled(true);
 }
 
 Uci::~Uci() {
@@ -141,7 +143,7 @@ void Uci::handleUci() {
   send("id author Aurora Team");
   send("option name Hash type spin default 64 min 1 max 4096");
   send("option name Ponder type check default false");
-  send("option name UseNNUE type check default false");
+  send("option name UseNNUE type check default true");
   send("option name NNUEFile type string default <empty>");
   send("uciok");
 }
@@ -320,19 +322,16 @@ void Uci::handleSetOption(std::istringstream& iss) {
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
     const bool enable = (lower == "true" || lower == "1" || lower == "yes" || lower == "on");
     nnue::setEnabled(enable);
-    if (enable && !nnue::isLoaded()) {
-      send("info string NNUE has no network loaded; set NNUEFile first");
-    } else {
-      send(std::string("info string NNUE ") + (enable ? "enabled" : "disabled"));
-    }
+    search_.clear();  // Scores from the other evaluation are not comparable.
+    send(std::string("info string NNUE ") + (enable ? "enabled" : "disabled"));
   } else if (name == "NNUEFile") {
-    if (!value.empty()) {
-      if (nnue::load(value)) {
-        nnue::setEnabled(true);
-        send("info string NNUE loaded " + value);
-      } else {
-        send("info string NNUE load failed " + value);
-      }
+    // Many GUIs send every option, including the ones left at "<empty>".
+    const bool built_in = value.empty() || value == "<empty>";
+    if (built_in ? nnue::loadDefault() : nnue::load(value)) {
+      search_.clear();
+      send("info string NNUE loaded " + (built_in ? "built-in network" : value));
+    } else {
+      send("info string NNUE load failed " + value + "; keeping the previous network");
     }
   }
 }

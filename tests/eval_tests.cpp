@@ -209,6 +209,25 @@ void test_gradients() {
   std::cout << "[OK] Training gradients\n";
 }
 
+void test_default_network() {
+  CHECK(nnue::loadDefault());
+  nnue::setEnabled(true);
+  const auto score = [](const char* fen) {
+    Position position;
+    CHECK(position.setFromFEN(fen));
+    return evaluate(position);  // From White's point of view.
+  };
+  CHECK(std::abs(score(kFens[3])) < 100);
+  CHECK(score("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1") > 400);
+  CHECK(score("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1") > 400);
+  CHECK(score("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1") < -400);
+  // Swapping colours and side to move must only flip the sign.
+  CHECK(score("r3k2r/8/8/3pP3/8/8/1p6/R3K2R w - - 0 1") ==
+        -score("r3k2r/1P6/8/8/3Pp3/8/8/R3K2R b - - 0 1"));
+  nnue::setEnabled(false);
+  std::cout << "[OK] Built-in network\n";
+}
+
 void test_nnue_loading() {
   Position position;
   nnue::setEnabled(true);
@@ -246,6 +265,7 @@ void test_nnue_loading() {
 
 int main() {
   test_changed_params_reach_cached_pawn_scores();
+  test_default_network();
   test_nnue_loading();
   test_nnue_incremental_updates();
   test_engine_matches_trainer();

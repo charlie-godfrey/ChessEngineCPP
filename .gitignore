@@ -6,6 +6,7 @@ cmake-build-*/
 # Networks, checkpoints and training data
 *.bin
 *.nnue
+!networks/*.nnue
 *.jsonl
 src/data/
 

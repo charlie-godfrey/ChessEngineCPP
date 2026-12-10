@@ -17,6 +17,8 @@ namespace aurora {
 PlayMode::PlayMode() : position_(), search_() {
   position_.set_startpos();
   game_keys_.push_back(position_.key());
+  nnue::loadDefault();
+  nnue::setEnabled(true);
 }
 
 void PlayMode::printBoard() const {
@@ -123,8 +125,8 @@ bool PlayMode::handleUserMove(const std::string& move_str) {
     std::cout << "Commands:\n";
     std::cout << "  <move>    - Enter move in UCI notation (e.g., e2e4, e7e5)\n";
     std::cout << "  depth/d   - Change engine search depth (1-30)\n";
-    std::cout << "  nnue <path> - Enable NNUE and load file\n";
-    std::cout << "  nnue off  - Disable NNUE\n";
+    std::cout << "  nnue on/off - Switch between NNUE and the hand-crafted evaluation\n";
+    std::cout << "  nnue <path> - Use another network\n";
     std::cout << "  moves     - Show all legal moves\n";
     std::cout << "  quit/q    - Quit game\n";
     std::cout << "  help/h/?  - Show this help\n";
@@ -137,25 +139,23 @@ bool PlayMode::handleUserMove(const std::string& move_str) {
     std::string arg;
     iss >> cmd;
     if (!(iss >> arg)) {
-      std::cout << "Usage: nnue <path> | nnue off\n";
+      std::cout << "Usage: nnue on | nnue off | nnue <path>\n";
       return false;
     }
-    if (arg == "off") {
-      nnue::setEnabled(false);
-      std::cout << "NNUE disabled\n";
-      return false;
-    }
-    nnue_path_ = arg;
-    if (nnue::load(nnue_path_)) {
+    if (arg == "on" || arg == "off") {
+      nnue::setEnabled(arg == "on");
+      std::cout << "NNUE " << (arg == "on" ? "enabled" : "disabled") << "\n";
+    } else if (nnue::load(arg)) {
       nnue::setEnabled(true);
-      std::cout << "NNUE enabled: " << nnue_path_ << "\n";
+      std::cout << "NNUE enabled: " << arg << "\n";
     } else {
-      nnue::setEnabled(false);
-      std::cout << "Failed to load NNUE: " << nnue_path_ << "\n";
+      std::cout << "Failed to load " << arg << "; nothing changed\n";
+      return false;
     }
+    search_.clear();  // Scores from the other evaluation are not comparable.
     return false;
   }
-  
+
   if (move_str == "moves" || move_str == "m") {
     Position temp_pos = position_;
     MoveList legal_moves;

@@ -180,6 +180,30 @@ void test_options_during_search() {
   std::cout << "[OK] setoption waits for the search to end\n";
 }
 
+void test_nnue_options() {
+  Session session;
+  const auto depthOneScore = [&] {
+    session.send("ucinewgame");
+    session.send("position fen r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10");
+    session.send("go depth 1");
+    sleepMs(100);
+    const std::string text = session.stopAndRead();
+    return text.substr(text.find(" score "), text.find(" nodes ") - text.find(" score "));
+  };
+  const std::string network = depthOneScore();
+  session.send("setoption name UseNNUE value false");
+  const std::string classic = depthOneScore();
+  CHECK(classic != network);
+
+  // A GUI sending the default back must not switch NNUE on or lose the network.
+  session.send("setoption name NNUEFile value <empty>");
+  CHECK(contains(session.stopAndRead(), "NNUE loaded built-in network"));
+  CHECK(depthOneScore() == classic);
+  session.send("setoption name UseNNUE value true");
+  CHECK(depthOneScore() == network);
+  std::cout << "[OK] NNUE options\n";
+}
+
 }  // namespace
 
 int main() {
@@ -191,6 +215,7 @@ int main() {
   test_info_lines();
   test_bad_positions();
   test_options_during_search();
+  test_nnue_options();
   std::cout << "\nAll UCI tests passed!\n";
   return 0;
 }

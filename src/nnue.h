@@ -51,6 +51,8 @@ struct NnueState {
 // not be called while a search is running.
 bool load(const std::string& path);
 bool load(std::istream& in);
+// The network built into the engine. NNUE still has to be enabled.
+bool loadDefault();
 bool isLoaded();
 void setEnabled(bool enabled);
 

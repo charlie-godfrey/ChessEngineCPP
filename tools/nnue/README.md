@@ -46,4 +46,5 @@ setoption name NNUEFile value /path/to/aurora.nnue
 ```
 
 A lower loss does not guarantee stronger play. Run a match against the previous
-network, for example in fastchess or cutechess-cli, before adopting a new one.
+network, for example in fastchess or cutechess-cli, before adopting a new one. To make
+it the default, replace `networks/aurora.nnue` and rebuild.
