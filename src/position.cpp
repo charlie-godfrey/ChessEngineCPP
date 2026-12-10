@@ -95,9 +95,14 @@ bool parse_int(std::string_view text, int& out) {
 }  // namespace
 
 Position::Position() {
-  zobrist::init_zobrist();
-  attacks::init_attacks();
-  magic::init_magic();
+  // A function-local static is initialised exactly once, even if several threads
+  // create their first Position at the same time.
+  [[maybe_unused]] static const bool tables_ready = [] {
+    zobrist::init_zobrist();
+    attacks::init_attacks();
+    magic::init_magic();
+    return true;
+  }();
   set_startpos();
 }
 
