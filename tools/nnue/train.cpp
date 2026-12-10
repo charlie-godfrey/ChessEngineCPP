@@ -244,6 +244,11 @@ int main(int argc, char** argv) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const double seen = static_cast<double>(step * options.batch);
     const double held_out_loss = heldOutLoss(model, held_out, options.threads);
+    if (!std::all_of(model.values.begin(), model.values.end(),
+                     [](float value) { return std::isfinite(value); })) {
+      std::cerr << "The weights are no longer finite; stopping" << std::endl;
+      std::exit(1);
+    }
     std::cout << std::setprecision(5) << seen / 1e6 << "M positions, loss "
               << loss_sum / static_cast<double>(since) << ", held out " << held_out_loss << ", "
               << static_cast<int>(seen / seconds / 1000) << "k/s, "

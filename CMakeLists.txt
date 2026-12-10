@@ -93,7 +93,10 @@ add_executable(nnue_train tools/nnue/train.cpp)
 target_link_libraries(nnue_train PRIVATE aurora_engine)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   # Training is only ever run where it was built, and is several times faster this way.
-  target_compile_options(nnue_train PRIVATE -march=native -ffast-math)
+  # Not -ffast-math: its approximate square root returns NaN for denormal numbers,
+  # which Adam's averages decay to in a long run.
+  target_compile_options(nnue_train PRIVATE
+    -march=native -fno-math-errno -fno-trapping-math -fno-signed-zeros -fassociative-math)
 endif()
 
 add_executable(aurora_tests tests/perft_tests.cpp)
