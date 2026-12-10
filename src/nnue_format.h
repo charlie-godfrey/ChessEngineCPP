@@ -1,23 +1,48 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
+// The network, shared by the engine and the training tools so that they cannot
+// disagree about it:
+//
+//   each side's view:  acc = bias + sum of the 256 weights of every piece present
+//   hidden value:      h = clamp(acc, 0, 1)^2
+//   score:             kScoreScale * (out_bias + own h . out[0..255]
+//                                              + opponent h . out[256..511])
+//
+// "Own" is the side to move. In the file, feature weights and biases are
+// multiplied by kQA, output weights by kQB and the output bias by kQA * kQB.
 namespace aurora::nnue {
 
-// Largest activation the 32-bit inference sums can take: 512 inputs * 127 * 32767
-// is just below INT32_MAX.
-constexpr std::int32_t kMaxActivation = 127;
+constexpr int kFeatureDim = 12 * 64;
+constexpr int kAccDim = 256;
 
+constexpr int kQA = 255;
+constexpr int kQB = 64;
+constexpr int kScoreScale = 400;
+
+// Limits that keep the 16 and 32-bit inference sums from overflowing. The trainer
+// clips its weights to them, and load() refuses networks that break them.
+constexpr int kMaxFeatureWeight = 32767 / 33;  // 32 pieces and the bias
+constexpr int kMaxOutputWeight = 32767 / kQA;
+
+// File layout: header, feature weights [kFeatureDim][kAccDim], feature bias
+// [kAccDim] and output weights [2 * kAccDim], all int16, then an int32 output bias.
 struct NnueHeader {
-  char magic[8];
-  std::uint32_t version = 2;
-  std::uint32_t feature_dim = 0;
-  std::uint32_t acc_dim = 0;
-  std::uint32_t h1_dim = 0;
-  std::uint32_t h2_dim = 0;
-  std::int32_t in_scale = 256;
-  std::int32_t out_scale = 256;
-  std::int32_t activation_max = 127;
+  char magic[8] = {'A', 'U', 'R', 'N', 'N', 'U', 'E', '\0'};
+  std::uint32_t version = 3;
+  std::uint32_t feature_dim = kFeatureDim;
+  std::uint32_t acc_dim = kAccDim;
+  std::int32_t qa = kQA;
+  std::int32_t qb = kQB;
+  std::int32_t score_scale = kScoreScale;
 };
+
+// `perspective` and `color` are 0 for White and 1 for Black; `type` is 0-5 from
+// pawn to king. Each side sees the board from its own end, own pieces first.
+constexpr int featureIndex(int perspective, int color, int type, int square) {
+  return ((color == perspective ? 0 : 6) + type) * 64 + (perspective == 0 ? square : square ^ 56);
+}
 
 }  // namespace aurora::nnue

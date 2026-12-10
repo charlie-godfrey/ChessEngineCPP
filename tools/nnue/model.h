@@ -1,0 +1,133 @@
+#pragma once
+
+#include "nnue_format.h"
+#include "record.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace aurora::nnue_tools {
+
+// The network in floating point, as it is trained. Also used for its gradients.
+struct Model {
+  static constexpr std::size_t kFeatureWeights =
+      static_cast<std::size_t>(nnue::kFeatureDim) * nnue::kAccDim;
+  static constexpr std::size_t kBiasAt = kFeatureWeights;
+  static constexpr std::size_t kOutputAt = kBiasAt + nnue::kAccDim;
+  static constexpr std::size_t kOutputBiasAt = kOutputAt + 2 * nnue::kAccDim;
+  static constexpr std::size_t kSize = kOutputBiasAt + 1;
+
+  std::vector<float> values = std::vector<float>(kSize, 0.0f);
+
+  float* feature(int index) {
+    return values.data() + static_cast<std::size_t>(index) * nnue::kAccDim;
+  }
+  const float* feature(int index) const {
+    return values.data() + static_cast<std::size_t>(index) * nnue::kAccDim;
+  }
+  float* bias() { return values.data() + kBiasAt; }
+  const float* bias() const { return values.data() + kBiasAt; }
+  float* output(int view) { return values.data() + kOutputAt + view * nnue::kAccDim; }
+  const float* output(int view) const { return values.data() + kOutputAt + view * nnue::kAccDim; }
+  float& outputBias() { return values[kOutputBiasAt]; }
+  float outputBias() const { return values[kOutputBiasAt]; }
+
+  void randomise(std::uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> feature_weight(0.0f, 1.0f / std::sqrt(768.0f));
+    std::normal_distribution<float> output_weight(0.0f, 1.0f / std::sqrt(512.0f));
+    std::fill(values.begin(), values.end(), 0.0f);
+    for (std::size_t i = 0; i < kFeatureWeights; ++i) values[i] = feature_weight(rng);
+    for (std::size_t i = kOutputAt; i < kOutputBiasAt; ++i) values[i] = output_weight(rng);
+  }
+
+  // Keeps weights [begin, end) inside the range their fixed-point version can hold.
+  void clip(std::size_t begin = 0, std::size_t end = kSize) {
+    constexpr float kFeatureLimit = static_cast<float>(nnue::kMaxFeatureWeight) / nnue::kQA;
+    constexpr float kOutputLimit = static_cast<float>(nnue::kMaxOutputWeight) / nnue::kQB;
+    for (std::size_t i = begin; i < std::min(end, kOutputAt); ++i) {
+      values[i] = std::clamp(values[i], -kFeatureLimit, kFeatureLimit);
+    }
+    for (std::size_t i = std::max(begin, kOutputAt); i < std::min(end, kOutputBiasAt); ++i) {
+      values[i] = std::clamp(values[i], -kOutputLimit, kOutputLimit);
+    }
+  }
+};
+
+using Hidden = std::array<std::array<float, nnue::kAccDim>, 2>;
+
+// Returns the raw output (1.0 is kScoreScale centipawns) for the side to move and
+// leaves the accumulators, before activation, in `acc`.
+inline float forward(const Model& model, const Features& features, Hidden& acc) {
+  float out = model.outputBias();
+  for (int view = 0; view < 2; ++view) {
+    float* values = acc[view].data();
+    std::copy_n(model.bias(), nnue::kAccDim, values);
+    for (int n = 0; n < features.count; ++n) {
+      const float* weights = model.feature(features.index[view][n]);
+      for (int i = 0; i < nnue::kAccDim; ++i) values[i] += weights[i];
+    }
+    const float* weights = model.output(view);
+    float sum = 0.0f;
+    for (int i = 0; i < nnue::kAccDim; ++i) {
+      const float h = std::min(1.0f, std::max(0.0f, values[i]));
+      sum += h * h * weights[i];
+    }
+    out += sum;
+  }
+  return out;
+}
+
+// Adds d(out) * output_gradient for every weight to `gradient`. `acc` must come
+// from forward() on the same features.
+inline void backward(const Model& model, const Features& features, const Hidden& acc,
+                     float output_gradient, Model& gradient) {
+  gradient.outputBias() += output_gradient;
+  for (int view = 0; view < 2; ++view) {
+    const float* values = acc[view].data();
+    const float* weights = model.output(view);
+    float* weight_gradient = gradient.output(view);
+    std::array<float, nnue::kAccDim> d;
+    for (int i = 0; i < nnue::kAccDim; ++i) {
+      const float h = std::min(1.0f, std::max(0.0f, values[i]));
+      weight_gradient[i] += output_gradient * h * h;
+      // The slope of clamp(x, 0, 1)^2 is 2x inside the range and 0 outside it.
+      d[i] = values[i] < 1.0f ? output_gradient * weights[i] * 2.0f * h : 0.0f;
+    }
+    float* bias_gradient = gradient.bias();
+    for (int i = 0; i < nnue::kAccDim; ++i) bias_gradient[i] += d[i];
+    for (int n = 0; n < features.count; ++n) {
+      float* feature_gradient = gradient.feature(features.index[view][n]);
+      for (int i = 0; i < nnue::kAccDim; ++i) feature_gradient[i] += d[i];
+    }
+  }
+}
+
+// Converts to fixed point and writes the file the engine loads.
+inline bool saveNetwork(const Model& model, const std::string& path) {
+  std::vector<std::int16_t> weights(Model::kOutputBiasAt);
+  for (std::size_t i = 0; i < weights.size(); ++i) {
+    const int scale = i < Model::kOutputAt ? nnue::kQA : nnue::kQB;
+    weights[i] = static_cast<std::int16_t>(std::lround(model.values[i] * scale));
+  }
+  const std::int32_t output_bias =
+      static_cast<std::int32_t>(std::lround(model.outputBias() * nnue::kQA * nnue::kQB));
+  const nnue::NnueHeader header;
+
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+  out.write(reinterpret_cast<const char*>(weights.data()),
+            static_cast<std::streamsize>(weights.size() * sizeof(weights[0])));
+  out.write(reinterpret_cast<const char*>(&output_bias), sizeof(output_bias));
+  out.close();
+  return static_cast<bool>(out);
+}
+
+}  // namespace aurora::nnue_tools

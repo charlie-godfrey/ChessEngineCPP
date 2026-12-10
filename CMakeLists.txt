@@ -79,12 +79,10 @@ target_link_libraries(nnue_sample PRIVATE aurora_engine)
 
 add_executable(nnue_train tools/nnue/train.cpp)
 target_link_libraries(nnue_train PRIVATE aurora_engine)
-
-add_executable(nnue_export tools/nnue/export.cpp)
-target_link_libraries(nnue_export PRIVATE aurora_engine)
-
-add_executable(nnue_validate tools/nnue/validate.cpp)
-target_link_libraries(nnue_validate PRIVATE aurora_engine)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  # Training is only ever run where it was built, and is several times faster this way.
+  target_compile_options(nnue_train PRIVATE -march=native -ffast-math)
+endif()
 
 add_executable(aurora_tests tests/perft_tests.cpp)
 target_link_libraries(aurora_tests PRIVATE aurora_engine)
@@ -118,6 +116,7 @@ target_link_libraries(aurora_search_tests PRIVATE aurora_engine)
 
 add_executable(aurora_eval_tests tests/eval_tests.cpp)
 target_link_libraries(aurora_eval_tests PRIVATE aurora_engine)
+target_include_directories(aurora_eval_tests PRIVATE tools/nnue)
 
 add_executable(aurora_uci_tests tests/uci_tests.cpp)
 target_link_libraries(aurora_uci_tests PRIVATE aurora_engine)

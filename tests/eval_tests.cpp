@@ -1,16 +1,21 @@
 #include "evaluate.h"
 #include "makemove.h"
+#include "model.h"
 #include "movegen.h"
 #include "nnue.h"
 #include "nnue_format.h"
 #include "position.h"
+#include "record.h"
 #include "check.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -34,40 +39,31 @@ void test_changed_params_reach_cached_pawn_scores() {
   std::cout << "[OK] Parameter changes are not hidden by the pawn cache\n";
 }
 
-// A small-valued pseudo-random network, big enough to give varied scores.
-void write_network(const std::string& path, std::uint32_t seed, bool truncated,
-                   std::int32_t activation_max = 127) {
-  nnue::NnueHeader header{};
-  std::memcpy(header.magic, "AURNNUE", 8);
-  header.feature_dim = nnue::kFeatureDim;
-  header.acc_dim = nnue::kAccDim;
-  header.h1_dim = nnue::kH1Dim;
-  header.h2_dim = nnue::kH2Dim;
-  header.in_scale = 2;
-  header.out_scale = 16;
-  header.activation_max = activation_max;
+nnue_tools::Model random_model(std::uint32_t seed) {
+  nnue_tools::Model model;
+  model.randomise(seed);
+  // Larger weights than a fresh network has, so that scores vary and some of the
+  // hidden values reach both ends of their range.
+  for (float& value : model.values) value *= 6.0f;
+  model.outputBias() = 0.1f;
+  model.clip();
+  // Round to what the file can hold, so that the engine has no excuse to differ.
+  for (std::size_t i = 0; i < nnue_tools::Model::kSize; ++i) {
+    const float scale = i < nnue_tools::Model::kOutputAt       ? nnue::kQA
+                        : i < nnue_tools::Model::kOutputBiasAt ? nnue::kQB
+                                                               : nnue::kQA * nnue::kQB;
+    model.values[i] = std::round(model.values[i] * scale) / scale;
+  }
+  return model;
+}
 
-  std::ofstream out(path, std::ios::binary);
-  out.write(reinterpret_cast<const char*>(&header), sizeof(header));
-  const auto write_weights = [&](std::size_t count, int range) {
-    std::vector<std::int16_t> weights(count);
-    for (auto& weight : weights) {
-      seed = seed * 1664525u + 1013904223u;
-      weight = static_cast<std::int16_t>(static_cast<int>((seed >> 8) % (2 * range + 1)) - range);
-    }
-    out.write(reinterpret_cast<const char*>(weights.data()),
-              static_cast<std::streamsize>(count * sizeof(std::int16_t)));
-  };
-  write_weights(nnue::kAccDim, 500);
-  write_weights(static_cast<std::size_t>(nnue::kFeatureDim) * nnue::kAccDim, 1000);
-  if (truncated) return;
-  write_weights(nnue::kH1Dim, 500);
-  write_weights(static_cast<std::size_t>(nnue::kH1Dim) * nnue::kInputDim, 6);
-  write_weights(nnue::kH2Dim, 500);
-  write_weights(static_cast<std::size_t>(nnue::kH2Dim) * nnue::kH1Dim, 9);
-  write_weights(nnue::kH2Dim, 200);
-  const std::int32_t out_bias = 100;
-  out.write(reinterpret_cast<const char*>(&out_bias), sizeof(out_bias));
+void write_bytes(const std::string& path, const std::string& bytes) {
+  std::ofstream(path, std::ios::binary) << bytes;
+}
+
+std::string read_bytes(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), {}};
 }
 
 int fresh_eval(const Position& position) {
@@ -92,49 +88,168 @@ void check_incremental(Position& position, int depth) {
   }
 }
 
-void test_nnue() {
-  const std::string path = "eval_tests_network.tmp";
-  nnue::setEnabled(true);
+const std::string kPath = "eval_tests_network.tmp";
 
-  write_network(path, 1, true);
-  CHECK(!nnue::load(path));
-  CHECK(!nnue::isLoaded());
-  CHECK(!nnue::enabled());
-  write_network(path, 1, false, 128);
-  CHECK(!nnue::load(path));  // Could overflow.
-
-  write_network(path, 1, false);
-  CHECK(nnue::load(path));
-  CHECK(nnue::enabled());
-
+const char* const kFens[] = {
   // Castling, promotions, captures and en passant for both sides.
-  for (const char* fen : {"r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
-                          "r3k2r/8/8/3pP3/8/8/1p6/R3K2R w KQkq d6 0 1"}) {
+  "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+  "r3k2r/8/8/3pP3/8/8/1p6/R3K2R w KQkq d6 0 1",
+  "r3k2r/1P6/8/8/3Pp3/8/8/R3K2R b KQkq d3 0 1",
+  "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+  "8/8/4k3/8/8/3QK3/8/8 b - - 0 1",
+};
+
+void test_nnue_incremental_updates() {
+  CHECK(nnue_tools::saveNetwork(random_model(1), kPath));
+  CHECK(nnue::load(kPath));
+  nnue::setEnabled(true);
+  for (const char* fen : kFens) {
     Position position;
     CHECK(position.setFromFEN(fen));
     check_incremental(position, 2);
-  }
 
-  // A failed load keeps the old network; a new one replaces cached state.
+    // Several moves with no evaluation in between, then back up again.
+    CHECK(position.setFromFEN(fen));
+    Undo undo[6];
+    Move played[6];
+    int count = 0;
+    for (; count < 6; ++count) {
+      MoveList moves;
+      generateLegalMoves(position, moves);
+      if (moves.size() == 0) break;
+      played[count] = moves[(count * 7 + 3) % moves.size()];
+      doMove(position, played[count], undo[count]);
+    }
+    CHECK(evaluate(position) == fresh_eval(position));
+    while (count > 0) {
+      --count;
+      undoMove(position, played[count], undo[count]);
+      CHECK(evaluate(position) == fresh_eval(position));
+    }
+  }
+  nnue::setEnabled(false);
+  std::cout << "[OK] NNUE incremental updates\n";
+}
+
+// The engine must compute the network that was trained.
+void test_engine_matches_trainer() {
+  int lowest = 0;
+  int highest = 0;
+  nnue::setEnabled(true);
+  for (std::uint32_t seed = 1; seed <= 5; ++seed) {
+    const nnue_tools::Model model = random_model(seed);
+    CHECK(nnue_tools::saveNetwork(model, kPath));
+    CHECK(nnue::load(kPath));
+    for (const char* fen : kFens) {
+      Position position;
+      CHECK(position.setFromFEN(fen));
+      MoveList moves;
+      generateLegalMoves(position, moves);
+      for (std::size_t i = 0; i < moves.size(); ++i) {
+        Undo undo;
+        doMove(position, moves[i], undo);
+        const nnue_tools::Record record = nnue_tools::makeRecord(position, 0);
+        nnue_tools::Hidden acc;
+        const float exact =
+            nnue_tools::forward(model, nnue_tools::featuresOf(record), acc) * nnue::kScoreScale;
+        const int white = evaluate(position);
+        const int engine = position.side_to_move() == Color::White ? white : -white;
+        if (std::abs(engine - exact) > 2.0f) {
+          std::cerr << position.toFEN() << ": engine " << engine << " trainer " << exact << "\n";
+        }
+        CHECK(std::abs(engine - exact) <= 2.0f);
+        lowest = std::min(lowest, engine);
+        highest = std::max(highest, engine);
+
+        // The stored record is the same position seen from White's side.
+        Position unpacked;
+        CHECK(unpacked.setFromFEN(nnue_tools::fenOf(record)));
+        CHECK(evaluate(unpacked) == engine);
+        undoMove(position, moves[i], undo);
+      }
+    }
+  }
+  CHECK(highest - lowest > 500);  // Otherwise the comparison proves little.
+  nnue::setEnabled(false);
+  std::cout << "[OK] Engine and trainer agree on the score\n";
+}
+
+// Compares the hand-written gradients with finite differences.
+void test_gradients() {
+  nnue_tools::Model model = random_model(3);
   Position position;
+  CHECK(position.setFromFEN(kFens[0]));
+  const nnue_tools::Features features =
+      nnue_tools::featuresOf(nnue_tools::makeRecord(position, 0));
+  nnue_tools::Hidden acc;
+  nnue_tools::Model gradient;
+  nnue_tools::forward(model, features, acc);
+  nnue_tools::backward(model, features, acc, 1.0f, gradient);
+
+  using nnue_tools::Model;
+  std::vector<std::size_t> checked = {Model::kOutputBiasAt};
+  for (std::size_t i = 0; i < nnue::kAccDim; i += 5) {
+    checked.push_back(static_cast<std::size_t>(features.index[0][3]) * nnue::kAccDim + i);
+    checked.push_back(static_cast<std::size_t>(features.index[1][7]) * nnue::kAccDim + i);
+    checked.push_back(Model::kBiasAt + i);
+    checked.push_back(Model::kOutputAt + i);
+    checked.push_back(Model::kOutputAt + nnue::kAccDim + i);
+  }
+  for (std::size_t i : checked) {
+    constexpr float kStep = 1e-2f;
+    const float original = model.values[i];
+    model.values[i] = original + kStep;
+    const float above = nnue_tools::forward(model, features, acc);
+    model.values[i] = original - kStep;
+    const float below = nnue_tools::forward(model, features, acc);
+    model.values[i] = original;
+    const float measured = (above - below) / (2 * kStep);
+    CHECK(std::abs(measured - gradient.values[i]) < 0.03f);
+  }
+  std::cout << "[OK] Training gradients\n";
+}
+
+void test_nnue_loading() {
+  Position position;
+  nnue::setEnabled(true);
+  CHECK(nnue_tools::saveNetwork(random_model(1), kPath));
+  const std::string good = read_bytes(kPath);
+  CHECK(nnue::load(kPath));
   const int first = evaluate(position);
-  write_network(path, 2, true);
-  CHECK(!nnue::load(path));
-  CHECK(evaluate(position) == first);
-  write_network(path, 2, false);
-  CHECK(nnue::load(path));
+
+  // Bad files are refused and the old network stays in use.
+  const auto refused = [&](const std::string& bytes) {
+    write_bytes(kPath, bytes);
+    return !nnue::load(kPath) && evaluate(position) == first;
+  };
+  CHECK(refused(""));
+  CHECK(refused(good.substr(0, good.size() - 1)));
+  CHECK(refused(good + "x"));
+  std::string wrong_version = good;
+  wrong_version[8] = 2;
+  CHECK(refused(wrong_version));
+  std::string overflowing = good;
+  overflowing[sizeof(nnue::NnueHeader)] = '\xff';  // The first weight becomes 32767.
+  overflowing[sizeof(nnue::NnueHeader) + 1] = '\x7f';
+  CHECK(refused(overflowing));
+
+  // A new network replaces accumulators cached from the old one.
+  CHECK(nnue_tools::saveNetwork(random_model(2), kPath));
+  CHECK(nnue::load(kPath));
   CHECK(evaluate(position) != first);
   CHECK(evaluate(position) == fresh_eval(position));
-
   nnue::setEnabled(false);
-  std::remove(path.c_str());
-  std::cout << "[OK] NNUE loading and incremental updates\n";
+  std::cout << "[OK] NNUE loading\n";
 }
 
 }  // namespace
 
 int main() {
   test_changed_params_reach_cached_pawn_scores();
-  test_nnue();
+  test_nnue_loading();
+  test_nnue_incremental_updates();
+  test_engine_matches_trainer();
+  test_gradients();
+  std::remove(kPath.c_str());
   return 0;
 }

@@ -1,9 +1,12 @@
 #pragma once
 
 #include "move.h"
+#include "nnue_format.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 #include <vector>
 
@@ -12,27 +15,6 @@ namespace aurora {
 class Position;
 
 namespace nnue {
-
-constexpr int kFeatureDim = 64 * 12 * 64;
-constexpr int kAccDim = 256;
-constexpr int kInputDim = 512;
-constexpr int kH1Dim = 128;
-constexpr int kH2Dim = 32;
-
-struct Accumulator {
-  std::array<std::int32_t, kAccDim> white{};
-  std::array<std::int32_t, kAccDim> black{};
-  bool white_valid = false;
-  bool black_valid = false;
-};
-
-// One accumulator per move made, so undoing a move is just a pop. Stays empty
-// while NNUE is off, which keeps Position cheap to copy.
-struct NnueState {
-  std::vector<Accumulator> stack;
-  std::size_t size = 0;
-  std::uint32_t network_id = 0;  // Network the accumulators were built from.
-};
 
 // The pieces a move takes off and puts on the board.
 struct Delta {
@@ -50,9 +32,25 @@ struct Delta {
   void remove(Piece piece, Square square) { removed[removed_count++] = {piece, square}; }
 };
 
+struct Accumulator {
+  alignas(64) std::array<std::array<std::int16_t, kAccDim>, 2> values;  // [perspective]
+  Delta delta;  // Change from the previous entry; unused in the first one.
+  bool computed = false;
+};
+
+// One accumulator per move made, so undoing a move is just a pop. Entries are only
+// computed when a position is evaluated. Stays empty while NNUE is off, which
+// keeps Position cheap to copy.
+struct NnueState {
+  std::vector<Accumulator> stack;
+  std::size_t size = 0;
+  std::uint32_t network_id = 0;  // Network the accumulators were built from.
+};
+
 // Replaces the current network. On failure the previous one stays in use. Must
 // not be called while a search is running.
 bool load(const std::string& path);
+bool load(std::istream& in);
 bool isLoaded();
 void setEnabled(bool enabled);
 
@@ -62,13 +60,11 @@ extern bool g_active;  // enabled by the user and a network is loaded
 inline bool enabled() { return detail::g_active; }
 
 void reset(NnueState& state);
-// Call after the board has been updated for the move.
-void push(const Position& position, NnueState& state, const Delta& delta);
+void push(NnueState& state, const Delta& delta);
 void pop(NnueState& state);
 
+// Score from White's point of view. Requires enabled().
 int evaluate(const Position& position);
-
-void extractFeatures(const Position& position, Color perspective, std::vector<std::uint16_t>& out);
 
 }  // namespace nnue
 }  // namespace aurora

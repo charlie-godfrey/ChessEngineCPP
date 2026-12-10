@@ -1,93 +1,48 @@
-# NNUE Training (CPU)
+# Training the NNUE evaluation
 
-This is a minimal end-to-end workflow using the NNUE tools added to this repo.
+The network has 768 inputs (piece, colour and square), one layer of 256 for each
+side's view of the board, and a single output. `src/nnue_format.h` defines it once
+for the engine and these tools, and `aurora_eval_tests` checks that both compute
+the same score.
 
-## 1) Build
+Everything runs on the CPU. Build in Release first:
 
 ```bash
 cmake -S . -B build
 cmake --build build -j
 ```
 
-## 2) Sample and shard positions
+## 1. Prepare the data
+
+Download and unpack `lichess_db_eval.jsonl` from <https://database.lichess.org/#evals>.
 
 ```bash
-./build/nnue_sample \
-  --dataset /path/to/lichess_db_eval.jsonl \
-  --out nnue_shard.bin \
-  --max-positions 100000 \
-  --target-depth 8 \
-  --mate-plies-max 4 \
-  --cp-abs-max 1200 \
-  --pv-swing-max 400 \
-  --min-nonpawn 6 \
-  --max-nonpawn 12
+./build/nnue_sample --dataset lichess_db_eval.jsonl --out nnue_data.bin
 ```
 
-## 3) Train (float model)
+This keeps the deepest evaluation of every quiet position, meaning the side to move
+is not in check and its best move is not a capture or promotion. It shuffles the
+result and writes 32 bytes per position. It needs the same space again for temporary
+files. `--max-lines` limits the input for a quick trial.
+
+## 2. Train
 
 ```bash
-./build/nnue_train \
-  --shard nnue_shard.bin \
-  --epochs 3 \
-  --lr 0.002 \
-  --lr-decay 0.85 \
-  --label-scale 2000 \
-  --grad-clip 5 \
-  --weight-clip 3 \
-  --weight-decay 1e-3 \
-  --hidden-clip 5 \
-  --acc-dim 256 \
-  --h1-dim 256 \
-  --h2-dim 32 \
-  --checkpoint nnue_ckpt \
-  --out nnue_float.bin
+./build/nnue_train --data nnue_data.bin --out aurora.nnue --positions 2e9
 ```
 
-To continue training from an existing float model while changing decay/clipping:
+The network is saved 40 times along the way, so a run can be stopped early. Watch
+the "held out" loss, which is measured on positions the network never trains on. If
+it rises while "loss" keeps falling, use more data rather than more passes.
 
-```bash
-./build/nnue_train \
-  --shard nnue_shard.bin \
-  --resume nnue_float.bin \
-  --epochs 2 \
-  --lr 0.001 \
-  --weight-clip 3 \
-  --weight-decay 5e-4 \
-  --out nnue_float.bin
-```
+At the end the file is loaded into the engine and compared with the trainer and with
+the hand-crafted evaluation.
 
-## 4) Export to engine NNUE format
-
-```bash
-./build/nnue_export \
-  --in nnue_float.bin \
-  --out nnue.bin \
-  --auto-scale \
-  --auto-input \
-  --dataset /path/to/lichess_db_eval.jsonl \
-  --auto-max 20000 \
-  --target-p95 600 \
-  --target-hidden-p95 64
-```
-
-## 5) Validate vs classic eval (optional)
-
-```bash
-./build/nnue_validate \
-  --dataset /path/to/lichess_db_eval.jsonl \
-  --nnue nnue.bin \
-  --target-depth 8 \
-  --max-positions 1000
-```
-
-## 6) Use NNUE in the engine (UCI)
+## 3. Test it
 
 ```text
-setoption name NNUEFile value /home/harl/projects/chess-engine/nnue.bin
-setoption name UseNNUE value true
+setoption name NNUEFile value /path/to/aurora.nnue
 ```
 
-Notes:
-- `--max-positions` keeps sampling and validation quick.
-- Filtering flags are tuned to avoid immediate mates and unstable tactical leaf nodes.
+A lower loss does not guarantee stronger play. Run a match against the previous
+network, for example in fastchess or cutechess-cli, before adopting a new one.
