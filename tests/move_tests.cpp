@@ -1,6 +1,6 @@
 #include "move.h"
+#include "check.h"
 
-#include <cassert>
 
 int main() {
   {
@@ -8,7 +8,7 @@ int main() {
         aurora::Square::E2,
         aurora::Square::E4,
         aurora::Piece::WhitePawn);
-    assert(aurora::toUci(move) == "e2e4");
+    CHECK(aurora::toUci(move) == "e2e4");
   }
 
   {
@@ -18,12 +18,12 @@ int main() {
         aurora::Piece::WhitePawn,
         aurora::Piece::None,
         aurora::PieceType::Queen);
-    assert(aurora::toUci(move) == "a7a8q");
+    CHECK(aurora::toUci(move) == "a7a8q");
   }
 
   {
     const auto move = aurora::fromUci("g1f3");
-    assert(aurora::toUci(move) == "g1f3");
+    CHECK(aurora::toUci(move) == "g1f3");
   }
 
   return 0;

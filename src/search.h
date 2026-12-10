@@ -66,10 +66,10 @@ class Search {
   static constexpr int kScoreMate = 32000;
   static constexpr int kScoreInfinity = 33000;
 
-  std::array<std::array<Move, 2>, kMaxDepth> killers_;
+  std::array<std::array<Move, 2>, kMaxDepth> killers_{};
 
   // Quiet history: [color][from * 64 + to]
-  std::array<std::array<int, 4096>, 2> history_;
+  std::array<std::array<int, 4096>, 2> history_{};
 
   // Countermove: [piece][to_square] -> refutation move
   std::array<std::array<Move, 64>, 12> countermove_{};

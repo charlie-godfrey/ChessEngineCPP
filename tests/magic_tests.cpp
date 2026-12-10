@@ -1,6 +1,6 @@
 #include "magic.h"
+#include "check.h"
 
-#include <cassert>
 
 namespace {
 
@@ -74,7 +74,6 @@ Bitboard next_rand(Bitboard& state) {
 }  // namespace
 
 int main() {
-#ifndef NDEBUG
   aurora::magic::init_magic();
 
   const Bitboard patterns[] = {
@@ -88,22 +87,21 @@ int main() {
 
   for (int sq = 0; sq < 64; ++sq) {
     for (Bitboard occ : patterns) {
-      assert(aurora::magic::rookAttacks(sq, occ) == rook_slow(sq, occ));
-      assert(aurora::magic::bishopAttacks(sq, occ) == bishop_slow(sq, occ));
-      assert(aurora::magic::queenAttacks(sq, occ)
+      CHECK(aurora::magic::rookAttacks(sq, occ) == rook_slow(sq, occ));
+      CHECK(aurora::magic::bishopAttacks(sq, occ) == bishop_slow(sq, occ));
+      CHECK(aurora::magic::queenAttacks(sq, occ)
              == (rook_slow(sq, occ) | bishop_slow(sq, occ)));
     }
 
     Bitboard state = 0x9E3779B97F4A7C15ULL ^ static_cast<Bitboard>(sq * 0xC6BC279692B5CC83ULL);
     for (int i = 0; i < 128; ++i) {
       const Bitboard occ = next_rand(state);
-      assert(aurora::magic::rookAttacks(sq, occ) == rook_slow(sq, occ));
-      assert(aurora::magic::bishopAttacks(sq, occ) == bishop_slow(sq, occ));
-      assert(aurora::magic::queenAttacks(sq, occ)
+      CHECK(aurora::magic::rookAttacks(sq, occ) == rook_slow(sq, occ));
+      CHECK(aurora::magic::bishopAttacks(sq, occ) == bishop_slow(sq, occ));
+      CHECK(aurora::magic::queenAttacks(sq, occ)
              == (rook_slow(sq, occ) | bishop_slow(sq, occ)));
     }
   }
-#endif
 
   return 0;
 }

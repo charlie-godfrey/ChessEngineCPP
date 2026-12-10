@@ -385,7 +385,6 @@ ZobristKey Position::compute_key() const {
 }
 
 bool Position::verify() const {
-#ifndef NDEBUG
   Bitboard occ_white = 0;
   Bitboard occ_black = 0;
 
@@ -426,9 +425,6 @@ bool Position::verify() const {
   }
 
   return true;
-#else
-  return true;
-#endif
 }
 
 bool Position::isSquareAttacked(Square square, Color byColor) const {
