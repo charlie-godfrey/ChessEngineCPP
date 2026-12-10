@@ -31,9 +31,10 @@ files. `--max-lines` limits the input for a quick trial.
 ./build/nnue_train --data nnue_data.bin --out aurora.nnue --positions 2e9
 ```
 
-The network is saved 40 times along the way, so a run can be stopped early. Watch
-the "held out" loss, which is measured on positions the network never trains on. If
-it rises while "loss" keeps falling, use more data rather than more passes.
+The run is checked 40 times along the way. Each time the "held out" loss, measured on
+positions the network never trains on, is the lowest so far, the network is saved. A
+run can therefore be stopped early, and a bad stretch cannot spoil the result. If
+that loss rises while the training loss keeps falling, use more data rather than more passes.
 
 At the end the file is loaded into the engine and compared with the trainer and with
 the hand-crafted evaluation.

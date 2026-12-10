@@ -15,6 +15,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -199,7 +200,11 @@ int main(int argc, char** argv) {
   model.randomise(options.seed);
   Model first_moment, second_moment;
   std::vector<Model> gradients(options.threads);
-  std::vector<double> losses(options.threads, 0.0);
+  std::vector<double> losses(options.threads, 0.0);  // For the current batch.
+  double loss_sum = 0.0;                             // Since the last report.
+  double usual_loss = 0.0;                           // Moving average per batch.
+  Model best;
+  double best_loss = std::numeric_limits<double>::infinity();
 
   const std::size_t batches =
       std::max<std::size_t>(1, static_cast<std::size_t>(options.positions / options.batch));
@@ -222,24 +227,34 @@ int main(int argc, char** argv) {
     const float progress = static_cast<float>(step) / static_cast<float>(batches);
     lr = options.final_lr +
          (options.lr - options.final_lr) * 0.5f * (1.0f + std::cos(3.14159265f * progress));
+
+    double batch_loss = 0.0;
+    for (double sum : losses) batch_loss += sum / static_cast<double>(options.batch);
+    loss_sum += batch_loss;
+    // A healthy run never jumps once it has settled, so say exactly where it did.
+    if (step > 1000 && batch_loss > 1.3 * usual_loss) {
+      std::cout << "warning: loss jumped from " << usual_loss << " to " << batch_loss
+                << " at batch " << step << std::endl;
+    }
+    usual_loss = step == 1 ? batch_loss : 0.98 * usual_loss + 0.02 * batch_loss;
     if (step % report_every != 0 && step != batches) return;
 
-    double loss = 0.0;
-    for (double& sum : losses) {
-      loss += sum;
-      sum = 0.0;
-    }
     const std::size_t since = step % report_every == 0 ? report_every : step % report_every;
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const double seen = static_cast<double>(step * options.batch);
+    const double held_out_loss = heldOutLoss(model, held_out, options.threads);
     std::cout << std::setprecision(5) << seen / 1e6 << "M positions, loss "
-              << loss / static_cast<double>(since * options.batch) << ", held out "
-              << heldOutLoss(model, held_out, options.threads) << ", "
+              << loss_sum / static_cast<double>(since) << ", held out " << held_out_loss << ", "
               << static_cast<int>(seen / seconds / 1000) << "k/s, "
               << static_cast<int>((static_cast<double>(batches) / step - 1.0) * seconds / 60)
               << " min left" << std::endl;
-    if (!saveNetwork(model, options.out)) std::cerr << "Cannot write " << options.out << std::endl;
+    loss_sum = 0.0;
+    if (held_out_loss < best_loss) {
+      best_loss = held_out_loss;
+      best = model;
+      if (!saveNetwork(best, options.out)) std::cerr << "Cannot write " << options.out << std::endl;
+    }
   };
   std::barrier gradients_ready(options.threads);
   std::barrier batch_done(options.threads, after_batch);
@@ -259,7 +274,7 @@ int main(int argc, char** argv) {
         loss += error * error;
         backward(model, features, acc, 2.0f * error * prediction * (1.0f - prediction), gradient);
       }
-      losses[t] += loss;
+      losses[t] = loss;
       gradients_ready.arrive_and_wait();
 
       // Adam, with each thread updating its own slice of the weights.
@@ -286,5 +301,5 @@ int main(int argc, char** argv) {
     }
   });
 
-  return report(model, options, held_out) ? 0 : 1;
+  return report(best, options, held_out) ? 0 : 1;
 }
