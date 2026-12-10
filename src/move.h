@@ -48,6 +48,12 @@ constexpr bool any_flag(MoveFlags flags, MoveFlags test) {
   return (static_cast<std::uint8_t>(flags) & static_cast<std::uint8_t>(test)) != 0;
 }
 
+// A pawn never promotes to a pawn, so 0 in the promotion field means "none".
+// That makes kNullMove decode to PieceType::None.
+constexpr std::uint32_t encode_promotion(PieceType type) {
+  return type == PieceType::None ? 0u : static_cast<std::uint32_t>(type);
+}
+
 constexpr Move make_move(Square from,
                          Square to,
                          Piece moved,
@@ -58,7 +64,7 @@ constexpr Move make_move(Square from,
        | pack_field(static_cast<std::uint32_t>(to), ToShift, 6)
        | pack_field(static_cast<std::uint32_t>(moved), MovedShift, 4)
        | pack_field(static_cast<std::uint32_t>(captured), CapturedShift, 4)
-       | pack_field(static_cast<std::uint32_t>(promotion), PromoShift, 4)
+       | pack_field(encode_promotion(promotion), PromoShift, 4)
        | pack_field(static_cast<std::uint32_t>(flags), FlagsShift, 4);
 }
 
@@ -79,7 +85,8 @@ constexpr Piece captured_piece(Move move) {
 }
 
 constexpr PieceType promotion_piece(Move move) {
-  return static_cast<PieceType>((move >> PromoShift) & field_mask(4));
+  const std::uint32_t field = (move >> PromoShift) & field_mask(4);
+  return field == 0 ? PieceType::None : static_cast<PieceType>(field);
 }
 
 constexpr MoveFlags move_flags(Move move) {
@@ -170,6 +177,8 @@ class MoveList {
  public:
   static constexpr std::size_t kCapacity = 256;
 
+  MoveList() {}  // Not "= default", which would zero the array under MoveList{}.
+
   constexpr void clear() { size_ = 0; }
   constexpr std::size_t size() const { return size_; }
   constexpr bool empty() const { return size_ == 0; }
@@ -192,7 +201,7 @@ class MoveList {
   constexpr const Move* data() const { return moves_.data(); }
 
  private:
-  std::array<Move, kCapacity> moves_{};
+  std::array<Move, kCapacity> moves_;  // Left uninitialised: only [0, size_) is read.
   std::size_t size_ = 0;
 };
 

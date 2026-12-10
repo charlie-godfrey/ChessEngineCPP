@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Release
+            build_type: Release
+            flags: -Wall -Wextra -Werror
+          # Assertions plus address and undefined-behaviour checks.
+          - name: Debug + sanitizers
+            build_type: Debug
+            flags: -Wall -Wextra -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
+          # Data races between the UCI and search threads.
+          - name: Thread sanitizer
+            build_type: RelWithDebInfo
+            flags: -Wall -Wextra -fsanitize=thread
+            tests: uci
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+      - name: Build
+        run: cmake --build build -j
+      - name: Test
+        # setarch -R turns off address randomisation, which the thread sanitizer in
+        # some GCC versions cannot cope with.
+        run: setarch "$(uname -m)" -R ctest --test-dir build --output-on-failure -j 2 -R "${{ matrix.tests }}"
+      - name: Bench signature
+        if: matrix.build_type == 'Release'
+        run: ./build/bench

@@ -1,7 +1,8 @@
 # Aurora Chess Engine (C++20)
 
-Performance-first C++20 scaffold for a chess engine with a modular engine library
-and multiple CLI entry points.
+A UCI chess engine in C++20: magic-bitboard move generation, a principal variation
+search with the usual pruning and extensions, a hand-crafted evaluation and an
+optional NNUE evaluation, plus the tools to tune and train both.
 
 ## Build (Linux: clang/gcc)
 
@@ -63,8 +64,36 @@ Run (PowerShell):
 .\build\Release\uci.exe
 ```
 
+## UCI support
+
+`go` understands `depth`, `nodes`, `mate`, `movetime`, `infinite`, `ponder`,
+`searchmoves` and the clock parameters, and `ponderhit` is supported. Options:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `Hash` | 64 | Hash table size in MB |
+| `Ponder` | false | Tells the GUI the engine can think on the opponent's time |
+| `NNUEFile` | | Network to load; a successful load also turns NNUE on |
+| `UseNNUE` | false | Switch between NNUE and the hand-crafted evaluation |
+
 ## Tests
 
 ```bash
 ctest --test-dir build --output-on-failure
 ```
+
+The checks run in every build type. For assertions and memory checks as well:
+
+```bash
+cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-O1 -fsanitize=address,undefined"
+cmake --build build-debug -j
+ctest --test-dir build-debug --output-on-failure
+```
+
+## Bench
+
+`./build/bench [depth]` searches 30 fixed positions and prints the total node
+count and speed. The count is deterministic, so quote it in commit messages: a
+refactor or speed-up must leave it unchanged, and a change to search or evaluation
+should be confirmed with self-play (for example an SPRT in fastchess or
+cutechess-cli) rather than with tests alone.

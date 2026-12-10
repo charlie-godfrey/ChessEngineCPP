@@ -499,7 +499,7 @@ std::vector<ParamSpec> build_search_specs(SearchParams& sp) {
     {"null_reduction_extra",      ParamType::Int,    &sp.null_reduction_extra,      nullptr, 0,    3,  1},
     {"lmp_base",                  ParamType::Int,    &sp.lmp_base,                  nullptr, 0,    8,  1},
     {"lmp_depth_sq_coeff",        ParamType::Int,    &sp.lmp_depth_sq_coeff,        nullptr, 0,    3,  1},
-    {"lmr_log_base",              ParamType::Double, nullptr, &sp.lmr_log_base,                1.0, 3.0, 0.1},
+    {"lmr_divisor",               ParamType::Double, nullptr, &sp.lmr_divisor,                 1.5, 4.0, 0.1},
     {"singular_margin",           ParamType::Int,    &sp.singular_margin,           nullptr, 30,  500, 15},
   };
 }
@@ -515,10 +515,9 @@ struct EvalLossResult {
   double mean_loss() const { return (count > 0) ? total_loss / static_cast<double>(count) : 0.0; }
 };
 
-EvalLossResult compute_eval_loss(const std::vector<TuningPosition>& positions,
-                                 const EvalParams& params, double K,
+// Uses the current eval parameters, which must not change while this runs.
+EvalLossResult compute_eval_loss(const std::vector<TuningPosition>& positions, double K,
                                  std::size_t begin, std::size_t end) {
-  setEvalParams(params);
   EvalLossResult result;
   Position pos;
 
@@ -539,7 +538,7 @@ EvalLossResult compute_eval_loss_mt(const std::vector<TuningPosition>& positions
   setEvalParams(params);
 
   if (num_threads <= 1) {
-    return compute_eval_loss(positions, params, K, 0, positions.size());
+    return compute_eval_loss(positions, K, 0, positions.size());
   }
 
   std::vector<std::thread> threads;
@@ -550,7 +549,7 @@ EvalLossResult compute_eval_loss_mt(const std::vector<TuningPosition>& positions
     std::size_t b = static_cast<std::size_t>(t) * chunk;
     std::size_t e = (t == num_threads - 1) ? positions.size() : b + chunk;
     threads.emplace_back([&, t, b, e]() {
-      results[static_cast<std::size_t>(t)] = compute_eval_loss(positions, params, K, b, e);
+      results[static_cast<std::size_t>(t)] = compute_eval_loss(positions, K, b, e);
     });
   }
   for (auto& thr : threads) thr.join();
@@ -711,8 +710,6 @@ struct SearchResult {
 };
 
 int engine_score_to_cp(int score, Color stm) {
-  constexpr int kScoreMate = 32000;
-  constexpr int kMateThreshold = kScoreMate - 64;
   int cp = score;
   if (score >= kMateThreshold)
     cp = kMateCpEquiv;
@@ -723,12 +720,10 @@ int engine_score_to_cp(int score, Color stm) {
 }
 
 SearchResult eval_position_search(const TuningPosition& tp, Search& search,
-                                  const EvalParams& eparams, int depth, double K) {
+                                  int depth, double K) {
   SearchResult sr;
   Position pos;
   if (!pos.setFromFEN(tp.fen)) return sr;
-
-  setEvalParams(eparams);
 
   SearchLimits limits;
   limits.max_depth = depth;
@@ -783,6 +778,9 @@ constexpr std::size_t kTunerTTMB = 4;
 SearchLossResult compute_search_loss(const std::vector<TuningPosition>& positions,
                                      const SearchParams& sparams, const EvalParams& eparams,
                                      int depth, double K, int num_threads) {
+  // Set once, before the workers start reading them.
+  setEvalParams(eparams);
+
   struct Accum {
     std::uint64_t move_quality_x1e12 = 0;
     std::uint64_t eval_loss_x1e12 = 0;
@@ -799,7 +797,7 @@ SearchLossResult compute_search_loss(const std::vector<TuningPosition>& position
 
     auto& acc = accums[static_cast<std::size_t>(tid)];
     for (std::size_t i = begin; i < end; ++i) {
-      auto sr = eval_position_search(positions[i], search, eparams, depth, K);
+      auto sr = eval_position_search(positions[i], search, depth, K);
       if (!sr.valid) continue;
       ++acc.valid;
       if (sr.best_move_match) ++acc.matches;

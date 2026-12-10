@@ -19,9 +19,8 @@ struct SearchParams {
   int lmp_depth_sq_coeff = 1;
   int lmr_min_depth = 3;
   int lmr_move_threshold = 1;
-  double lmr_log_base = 1.5;
+  double lmr_divisor = 2.25;  // Larger reduces late moves less.
   int singular_margin = 150;
-  int singular_depth_reduction = 3;
   int check_extension = 1;
   int q_check_extension = 1;
   int q_extension_margin = 2;

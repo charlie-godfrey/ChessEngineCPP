@@ -257,9 +257,14 @@ static constexpr int kPawnTableSize = 16384;
 
 struct PawnEntry {
   ZobristKey key = 0;
+  std::uint32_t params_version = 0;  // 0 = never filled in
   Score score{};
   Bitboard passed[2]{};
 };
+
+// Bumped whenever the parameters change, which makes every cached score stale in
+// all threads' tables at once.
+static std::uint32_t g_params_version = 1;
 
 static thread_local std::array<PawnEntry, kPawnTableSize> g_pawn_table{};
 
@@ -335,9 +340,10 @@ const EvalParams& evalParams() {
 
 void setEvalParams(const EvalParams& params) {
   g_eval_params = params;
+  ++g_params_version;
 }
 
-int calculateGamePhase(const Position& pos) {
+int endgamePhase(const Position& pos) {
   int phase = 24;
   phase -= popcount(pos.pieces(Color::White, PieceType::Queen)) * 4;
   phase -= popcount(pos.pieces(Color::Black, PieceType::Queen)) * 4;
@@ -437,7 +443,6 @@ void initAttackTables(const Position& pos, EvalContext& ctx) {
 Score evaluateMaterialPST(const Position& pos, Color c) {
   const EvalParams& params = g_eval_params;
   Score score{};
-  int ci = static_cast<int>(c);
 
   const std::array<int, 64>* pst_mg[] = {
     &PawnPST_MG, &KnightPST_MG, &BishopPST_MG, &RookPST_MG, &QueenPST_MG
@@ -722,7 +727,7 @@ Score evaluatePawnsCached(const Position& pos, Bitboard passedOut[2]) {
   ZobristKey pawnKey = computePawnKey(pos);
   int idx = pawnKey & (kPawnTableSize - 1);
   PawnEntry& entry = g_pawn_table[idx];
-  if (entry.key == pawnKey) {
+  if (entry.key == pawnKey && entry.params_version == g_params_version) {
     passedOut[0] = entry.passed[0];
     passedOut[1] = entry.passed[1];
     return entry.score;
@@ -814,6 +819,7 @@ Score evaluatePawnsCached(const Position& pos, Bitboard passedOut[2]) {
     }
   }
 
+  entry.params_version = g_params_version;
   entry.key = pawnKey;
   entry.score = score;
   entry.passed[0] = passed[0];
@@ -1178,7 +1184,6 @@ int computeScaleFactor(const Position& pos, int eg) {
   int sf = 64; // normal = 64
 
   Color strong = (eg > 0) ? Color::White : Color::Black;
-  Color weak = opposite(strong);
 
   int strongPawns = popcount(pos.pieces(strong, PieceType::Pawn));
 
@@ -1234,7 +1239,7 @@ int computeScaleFactor(const Position& pos, int eg) {
 // ---------------------------------------------------------------------------
 int evaluateInternal(const Position& pos) {
   const EvalParams& params = g_eval_params;
-  int phase = calculateGamePhase(pos);
+  int phase = endgamePhase(pos);
 
   // Build attack tables
   EvalContext ctx{};

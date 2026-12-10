@@ -2,8 +2,8 @@
 #include "movegen.h"
 #include "position.h"
 #include "zobrist.h"
+#include "check.h"
 
-#include <cassert>
 #include <cstdlib>
 #include <iostream>
 #include <vector>
@@ -48,7 +48,7 @@ void test_zobrist_captures() {
   // Setup position with capture opportunities
   aurora::Position position;
   const char* fen = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4";
-  assert(position.setFromFEN(fen));
+  CHECK(position.setFromFEN(fen));
   verify_zobrist(position, "capture test initial");
   
   aurora::MoveList moves;
@@ -74,7 +74,7 @@ void test_zobrist_castling() {
   // Setup position with castling rights
   aurora::Position position;
   const char* fen = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1";
-  assert(position.setFromFEN(fen));
+  CHECK(position.setFromFEN(fen));
   verify_zobrist(position, "castling test initial");
   
   aurora::MoveList moves;
@@ -103,6 +103,9 @@ void test_zobrist_castling() {
     }
   }
   
+  CHECK(found_white_ks_castle);
+  CHECK(found_white_qs_castle);
+
   // Test black castling
   position.setFromFEN("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1");
   aurora::generateLegalMoves(position, moves);
@@ -125,7 +128,7 @@ void test_zobrist_en_passant() {
   // Setup position with en passant opportunity
   aurora::Position position;
   const char* fen = "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3";
-  assert(position.setFromFEN(fen));
+  CHECK(position.setFromFEN(fen));
   verify_zobrist(position, "en passant test initial");
   
   aurora::MoveList moves;
@@ -146,9 +149,7 @@ void test_zobrist_en_passant() {
     }
   }
   
-  if (!found_ep) {
-    std::cerr << "[WARN] No en passant move found in test position\n";
-  }
+  CHECK(found_ep);
   
   // Test setting EP square via double push
   position.setFromFEN("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
@@ -173,8 +174,8 @@ void test_zobrist_en_passant() {
 void test_zobrist_promotions() {
   // Setup position with promotion opportunities
   aurora::Position position;
-  const char* fen = "8/P7/8/8/8/8/8/8 w - - 0 1";
-  assert(position.setFromFEN(fen));
+  const char* fen = "4k3/P7/8/8/8/8/8/4K3 w - - 0 1";
+  CHECK(position.setFromFEN(fen));
   verify_zobrist(position, "promotion test initial");
   
   aurora::MoveList moves;
@@ -194,15 +195,13 @@ void test_zobrist_promotions() {
     }
   }
   
-  if (!found_promotion) {
-    std::cerr << "[WARN] No promotion move found in test position\n";
-  } else {
-    std::cout << "[OK] Promotion move zobrist preservation\n";
-  }
+  CHECK(found_promotion);
+  std::cout << "[OK] Promotion move zobrist preservation\n";
   
   // Test capture promotion
-  position.setFromFEN("n7/P7/8/8/8/8/8/8 w - - 0 1");
+  CHECK(position.setFromFEN("1n2k3/P7/8/8/8/8/8/4K3 w - - 0 1"));
   aurora::generateLegalMoves(position, moves);
+  bool found_capture_promotion = false;
   
   for (std::size_t i = 0; i < moves.size(); ++i) {
     const aurora::PieceType promo = aurora::promotion_piece(moves[i]);
@@ -213,9 +212,11 @@ void test_zobrist_promotions() {
       verify_zobrist(position, "after capture-promotion move");
       aurora::undoMove(position, moves[i], undo);
       verify_zobrist(position, "after undoing capture-promotion move");
+      found_capture_promotion = true;
       break;
     }
   }
+  CHECK(found_capture_promotion);
   
   std::cout << "[OK] Capture-promotion move zobrist preservation\n";
 }
@@ -267,7 +268,7 @@ void test_zobrist_castling_rights_loss() {
   // Test that losing castling rights updates zobrist correctly
   aurora::Position position;
   const char* fen = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1";
-  assert(position.setFromFEN(fen));
+  CHECK(position.setFromFEN(fen));
   verify_zobrist(position, "castling rights test initial");
   
   // Move king - should lose castling rights

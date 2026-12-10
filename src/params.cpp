@@ -127,9 +127,8 @@ std::string engineParamsToJson(const EngineParams& params) {
   out << "\"lmp_depth_sq_coeff\":" << params.search.lmp_depth_sq_coeff << ",";
   out << "\"lmr_min_depth\":" << params.search.lmr_min_depth << ",";
   out << "\"lmr_move_threshold\":" << params.search.lmr_move_threshold << ",";
-  out << "\"lmr_log_base\":" << params.search.lmr_log_base << ",";
+  out << "\"lmr_divisor\":" << params.search.lmr_divisor << ",";
   out << "\"singular_margin\":" << params.search.singular_margin << ",";
-  out << "\"singular_depth_reduction\":" << params.search.singular_depth_reduction << ",";
   out << "\"check_extension\":" << params.search.check_extension << ",";
   out << "\"q_check_extension\":" << params.search.q_check_extension << ",";
   out << "\"q_extension_margin\":" << params.search.q_extension_margin << ",";
@@ -201,9 +200,8 @@ bool parseEngineParamsJson(const std::string& json, EngineParams& out) {
   any |= extract_int(json, "lmp_depth_sq_coeff", sp.lmp_depth_sq_coeff);
   any |= extract_int(json, "lmr_min_depth", sp.lmr_min_depth);
   any |= extract_int(json, "lmr_move_threshold", sp.lmr_move_threshold);
-  any |= extract_double(json, "lmr_log_base", sp.lmr_log_base);
+  any |= extract_double(json, "lmr_divisor", sp.lmr_divisor);
   any |= extract_int(json, "singular_margin", sp.singular_margin);
-  any |= extract_int(json, "singular_depth_reduction", sp.singular_depth_reduction);
   any |= extract_int(json, "check_extension", sp.check_extension);
   any |= extract_int(json, "q_check_extension", sp.q_check_extension);
   any |= extract_int(json, "q_extension_margin", sp.q_extension_margin);

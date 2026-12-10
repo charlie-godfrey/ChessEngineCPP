@@ -5,9 +5,11 @@
 #include "position.h"
 #include "search.h"
 #include "transposition.h"
+#include "check.h"
 
-#include <cassert>
+#include <chrono>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -28,19 +30,18 @@ void test_transposition_table_basic() {
   
   // Probe should find it
   aurora::TTEntry entry;
-  assert(tt.probe(key1, entry));
-  assert(entry.key == key1);
-  assert(entry.bestMove == test_move);
-  assert(entry.score == score);
-  assert(entry.depth == depth);
-  assert(entry.bound == aurora::BoundType::Exact);
+  CHECK(tt.probe(key1, entry));
+  CHECK(entry.bestMove == test_move);
+  CHECK(entry.score == score);
+  CHECK(entry.depth == depth);
+  CHECK(entry.bound == aurora::BoundType::Exact);
   
   // Different key should not be found
   aurora::Position pos2;
-  assert(pos2.setFromFEN(
+  CHECK(pos2.setFromFEN(
       "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"));
   const aurora::ZobristKey key2 = pos2.key();
-  assert(!tt.probe(key2, entry));  // Should not find different position
+  CHECK(!tt.probe(key2, entry));  // Should not find different position
   
   std::cout << "[OK] Transposition table basic store/probe\n";
 }
@@ -61,19 +62,19 @@ void test_transposition_table_replace() {
   
   // Probe should return second entry
   aurora::TTEntry entry;
-  assert(tt.probe(key, entry));
-  assert(entry.bestMove == move2);
-  assert(entry.score == 200);
-  assert(entry.depth == 5);
-  assert(entry.bound == aurora::BoundType::Lower);
+  CHECK(tt.probe(key, entry));
+  CHECK(entry.bestMove == move2);
+  CHECK(entry.score == 200);
+  CHECK(entry.depth == 5);
+  CHECK(entry.bound == aurora::BoundType::Lower);
 
   // A qsearch result must not replace a deeper main-search result.
   tt.store(key, aurora::kNullMove, -50, -1, aurora::BoundType::Upper);
-  assert(tt.probe(key, entry));
-  assert(entry.bestMove == move2);
-  assert(entry.score == 200);
-  assert(entry.depth == 5);
-  assert(entry.bound == aurora::BoundType::Lower);
+  CHECK(tt.probe(key, entry));
+  CHECK(entry.bestMove == move2);
+  CHECK(entry.score == 200);
+  CHECK(entry.depth == 5);
+  CHECK(entry.bound == aurora::BoundType::Lower);
   
   std::cout << "[OK] Transposition table replacement\n";
 }
@@ -89,13 +90,13 @@ void test_transposition_table_clear() {
   
   // Probe should find it
   aurora::TTEntry entry;
-  assert(tt.probe(key, entry));
+  CHECK(tt.probe(key, entry));
   
   // Clear
   tt.clear();
   
   // Probe should not find it
-  assert(!tt.probe(key, entry));
+  CHECK(!tt.probe(key, entry));
   
   std::cout << "[OK] Transposition table clear\n";
 }
@@ -109,7 +110,7 @@ void test_search_basic() {
   aurora::Move best_move = search.start(position, 1);
   
   // Should return a valid move (not null move unless checkmate)
-  assert(best_move != aurora::kNullMove);
+  CHECK(best_move != aurora::kNullMove);
   
   // Verify move is legal
   aurora::MoveList legal_moves;
@@ -121,8 +122,8 @@ void test_search_basic() {
       break;
     }
   }
-  assert(found || legal_moves.size() == 0);  // Move should be legal (or no moves)
-  assert(search.nodesSearched() > legal_moves.size());
+  CHECK(found || legal_moves.size() == 0);  // Move should be legal (or no moves)
+  CHECK(search.nodesSearched() > legal_moves.size());
 
   std::cout << "[OK] Basic search returns legal move\n";
 }
@@ -135,7 +136,7 @@ void test_search_transposition_table_usage() {
   
   // First search
   aurora::Move move1 = search1.start(position, 2);
-  assert(move1 != aurora::kNullMove);
+  CHECK(move1 != aurora::kNullMove);
   
   // Make the move and search again (should use TT)
   aurora::Undo undo;
@@ -143,76 +144,63 @@ void test_search_transposition_table_usage() {
   
   // Second search (position changed, but should still use TT for sub-positions)
   aurora::Move move2 = search2.start(position, 2);
-  assert(move2 != aurora::kNullMove);
+  CHECK(move2 != aurora::kNullMove);
   
   aurora::undoMove(position, move1, undo);
   
   // Third search from same position should use TT hash moves
   aurora::Move move3 = search1.start(position, 3);
-  assert(move3 != aurora::kNullMove);
+  CHECK(move3 != aurora::kNullMove);
   
   std::cout << "[OK] Search uses transposition table\n";
 }
 
 void test_search_mate_detection() {
-  // Test mate detection: mate in 1
+  // White mates in one with Qxf7#.
   aurora::Position position;
-  // Position: White to move, mate in 1
-  // r1bqkb1r/pppp1Qpp/2n2n2/2B1p3/4P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 4
-  const char* mate_in_1_fen = "r1bqkb1r/pppp1Qpp/2n2n2/2B1p3/4P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 4";
-  assert(position.setFromFEN(mate_in_1_fen));
-  
+  CHECK(position.setFromFEN(
+      "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4"));
+
   aurora::Search search;
-  // Search should detect mate quickly
-  aurora::Move best_move = search.start(position, 3);
-  
-  // At depth 3, should find the checkmate or a strong response
-  assert(best_move != aurora::kNullMove);
-  
+  const aurora::Move best_move = search.start(position, 3);
+  CHECK(aurora::toUci(best_move) == "h5f7");
+  CHECK(search.getScore(position) == 32000 - 1);
+
   std::cout << "[OK] Mate detection test\n";
 }
 
 void test_search_checkmate() {
-  // Test that checkmate positions return appropriate result
+  // Black has already been mated by Qxf7#, defended by the bishop on c4.
   aurora::Position position;
-  // Position: Black is checkmated
-  const char* checkmated_fen = "r1bqkb1r/pppp1Qpp/2n2n2/2B1p3/4P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 4";
-  assert(position.setFromFEN(checkmated_fen));
-  
-  // Verify position is indeed checkmate
+  CHECK(position.setFromFEN(
+      "r1bqkb1r/pppp1Qpp/2n2n2/4p3/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 4"));
+
   aurora::MoveList moves;
   aurora::generateLegalMoves(position, moves);
-  assert(moves.size() == 0);  // No legal moves = checkmate
-  assert(position.inCheck(position.side_to_move()));
-  
+  CHECK(moves.size() == 0);
+  CHECK(position.inCheck(position.side_to_move()));
+
   aurora::Search search;
-  aurora::Move best_move = search.start(position, 2);
-  
-  // In checkmate, search should still return null move or handle gracefully
-  // (actual behavior depends on implementation)
-  
+  CHECK(search.start(position, 2) == aurora::kNullMove);
+  CHECK(search.getScore(position) == -32000);
+
   std::cout << "[OK] Checkmate handling\n";
 }
 
 void test_search_stalemate() {
-  // Test stalemate detection
+  // White's king on d1 has no moves and is not in check.
   aurora::Position position;
-  // Position: Stalemate (king has no legal moves, not in check)
-  const char* stalemate_fen = "8/8/8/8/8/3k4/3P4/3K4 b - - 0 1";
-  assert(position.setFromFEN(stalemate_fen));
-  
-  // Verify stalemate
+  CHECK(position.setFromFEN("8/8/8/8/8/3k4/3p4/3K4 w - - 0 1"));
+
   aurora::MoveList moves;
   aurora::generateLegalMoves(position, moves);
-  assert(moves.size() == 0);  // No legal moves
-  assert(!position.inCheck(position.side_to_move()));  // Not in check
-  
+  CHECK(moves.size() == 0);
+  CHECK(!position.inCheck(position.side_to_move()));
+
   aurora::Search search;
-  aurora::Move best_move = search.start(position, 2);
-  
-  // In stalemate, search should handle gracefully
-  // (best_move should be null move or search returns draw score)
-  
+  CHECK(search.start(position, 2) == aurora::kNullMove);
+  CHECK(search.getScore(position) == 0);
+
   std::cout << "[OK] Stalemate handling\n";
 }
 
@@ -223,11 +211,11 @@ void test_search_iterative_deepening() {
   
   // Search to depth 3
   aurora::Move move1 = search.start(position, 3);
-  assert(move1 != aurora::kNullMove);
+  CHECK(move1 != aurora::kNullMove);
   
   // Search to depth 4
   aurora::Move move2 = search.start(position, 4);
-  assert(move2 != aurora::kNullMove);
+  CHECK(move2 != aurora::kNullMove);
   
   // Should complete without errors (move2 might differ from move1)
   
@@ -241,15 +229,15 @@ void test_search_same_position_different_depths() {
   
   // Search depth 2
   aurora::Move move1 = search.start(position, 2);
-  assert(move1 != aurora::kNullMove);
+  CHECK(move1 != aurora::kNullMove);
   
   // Search depth 3 (should reuse TT entries from depth 2)
   aurora::Move move2 = search.start(position, 3);
-  assert(move2 != aurora::kNullMove);
+  CHECK(move2 != aurora::kNullMove);
   
   // Search depth 4 (should reuse more TT entries)
   aurora::Move move3 = search.start(position, 4);
-  assert(move3 != aurora::kNullMove);
+  CHECK(move3 != aurora::kNullMove);
   
   // TT should have entries from previous searches
   // (indirectly verified by search completing)
@@ -261,7 +249,7 @@ void test_reported_score_uses_latest_completed_search() {
   aurora::Position position;
   aurora::Search search;
 
-  assert(search.start(position, 12) != aurora::kNullMove);
+  CHECK(search.start(position, 12) != aurora::kNullMove);
 
   int latest_score = 0;
   int latest_depth = 0;
@@ -272,9 +260,9 @@ void test_reported_score_uses_latest_completed_search() {
     latest_depth = info.depth;
   };
 
-  assert(search.start(position, limits) != aurora::kNullMove);
-  assert(latest_depth == limits.max_depth);
-  assert(search.getScore(position) == latest_score);
+  CHECK(search.start(position, limits) != aurora::kNullMove);
+  CHECK(latest_depth == limits.max_depth);
+  CHECK(search.getScore(position) == latest_score);
 
   std::cout << "[OK] Reported score is from latest completed search\n";
 }
@@ -282,7 +270,7 @@ void test_reported_score_uses_latest_completed_search() {
 void test_root_move_uses_latest_search_not_stale_tt() {
   aurora::Position start_position;
   aurora::Search reused_search;
-  assert(reused_search.start(start_position, 12) != aurora::kNullMove);
+  CHECK(reused_search.start(start_position, 12) != aurora::kNullMove);
 
   aurora::MoveList legal_moves;
   aurora::generateLegalMoves(start_position, legal_moves);
@@ -293,7 +281,7 @@ void test_root_move_uses_latest_search_not_stale_tt() {
       break;
     }
   }
-  assert(d4 != aurora::kNullMove);
+  CHECK(d4 != aurora::kNullMove);
 
   aurora::Undo undo;
   aurora::doMove(start_position, d4, undo);
@@ -305,12 +293,12 @@ void test_root_move_uses_latest_search_not_stale_tt() {
     latest_info = info;
   };
   const aurora::Move reused_move = reused_search.start(start_position, limits);
-  assert(latest_info.depth == limits.max_depth);
-  assert(reused_move == latest_info.best_move);
-  assert(reused_search.getScore(start_position) == latest_info.score);
+  CHECK(latest_info.depth == limits.max_depth);
+  CHECK(reused_move == latest_info.best_move);
+  CHECK(reused_search.getScore(start_position) == latest_info.score);
   const std::vector<aurora::Move> pv = reused_search.getPV(start_position);
-  assert(!pv.empty());
-  assert(pv.front() == reused_move);
+  CHECK(!pv.empty());
+  CHECK(pv.front() == reused_move);
 
   std::cout << "[OK] Root move uses latest search, not stale TT entry\n";
 }
@@ -322,15 +310,15 @@ void test_search_move_quality() {
   
   // Search depth 3
   aurora::Move best_move = search.start(position, 3);
-  assert(best_move != aurora::kNullMove);
+  CHECK(best_move != aurora::kNullMove);
   
   // Verify move is from a reasonable square (pawns, knights, etc.)
   aurora::Square from = aurora::from_square(best_move);
   aurora::Square to = aurora::to_square(best_move);
   
-  assert(from != aurora::Square::None);
-  assert(to != aurora::Square::None);
-  assert(from != to);
+  CHECK(from != aurora::Square::None);
+  CHECK(to != aurora::Square::None);
+  CHECK(from != to);
   
   // Verify the move is legal
   aurora::MoveList legal_moves;
@@ -345,7 +333,7 @@ void test_search_move_quality() {
       break;
     }
   }
-  assert(is_legal);
+  CHECK(is_legal);
   
   std::cout << "[OK] Search returns quality moves\n";
 }
@@ -355,14 +343,14 @@ void test_search_quiescence() {
   aurora::Position position;
   // Position with captures available
   const char* capture_fen = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq e6 0 4";
-  assert(position.setFromFEN(capture_fen));
+  CHECK(position.setFromFEN(capture_fen));
   
   aurora::Search search;
   // Search depth 1 should trigger quiescence
   aurora::Move best_move = search.start(position, 1);
   
   // Should find a reasonable move (might be a capture due to quiescence)
-  assert(best_move != aurora::kNullMove);
+  CHECK(best_move != aurora::kNullMove);
   
   std::cout << "[OK] Quiescence search\n";
 }
@@ -378,8 +366,8 @@ void test_search_repetition_history() {
   aurora::SearchLimits root_limits;
   root_limits.max_depth = 1;
   root_limits.game_history = &repeated_history;
-  assert(root_search.start(position, root_limits) != aurora::kNullMove);
-  assert(!root_search.getPV(position).empty());
+  CHECK(root_search.start(position, root_limits) != aurora::kNullMove);
+  CHECK(!root_search.getPV(position).empty());
 
   // A history containing only the current position should behave exactly like
   // no supplied history, including during the same-node IID search.
@@ -392,11 +380,129 @@ void test_search_repetition_history() {
   current_history_limits.game_history = &current_only_history;
   const aurora::Move current_history_move =
       current_history_search.start(position, current_history_limits);
-  assert(current_history_move == no_history_move);
-  assert(current_history_search.nodesSearched() ==
+  CHECK(current_history_move == no_history_move);
+  CHECK(current_history_search.nodesSearched() ==
          no_history_search.nodesSearched());
 
   std::cout << "[OK] Repetition history and IID\n";
+}
+
+aurora::Move findMove(const aurora::Position& position, const std::string& text) {
+  aurora::MoveList moves;
+  aurora::generateLegalMoves(position, moves);
+  for (std::size_t i = 0; i < moves.size(); ++i) {
+    if (aurora::toUci(moves[i]) == text) return moves[i];
+  }
+  return aurora::kNullMove;
+}
+
+void test_search_is_deterministic() {
+  const char* fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
+  aurora::Position position;
+  CHECK(position.setFromFEN(fen));
+  aurora::Search first;
+  aurora::Search second;
+  const aurora::Move move = first.start(position, 7);
+  CHECK(second.start(position, 7) == move);
+  CHECK(second.nodesSearched() == first.nodesSearched());
+
+  // clear() forgets everything the previous search learned.
+  second.clear();
+  CHECK(second.start(position, 7) == move);
+  CHECK(second.nodesSearched() == first.nodesSearched());
+  CHECK(position.toFEN() == fen);
+  std::cout << "[OK] Search is deterministic\n";
+}
+
+void test_search_tactics() {
+  struct Tactic { const char* fen; const char* best; int depth; };
+  const Tactic tactics[] = {
+    {"2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1", "g3g6", 11},
+    {"5rk1/1ppb3p/p1pb4/6q1/3P1p1r/2P1R2P/PP1BQ1P1/5RKN w - - 0 1", "e3g3", 10},
+    {"r1bq2rk/pp3pbp/2p1p1pQ/7P/3P4/2PB1N2/PP3PPR/2KR4 w - - 0 1", "h6h7", 8},
+    {"7k/p7/1R5K/6r1/6p1/6P1/8/8 w - - 0 1", "b6b7", 10},
+    {"8/4P1k1/8/8/8/8/1r6/4K3 w - - 0 1", "e7e8q", 4},    // quiet promotion
+    {"3r4/2P2k2/8/8/8/8/8/4K3 w - - 0 1", "c7d8q", 4},    // capturing promotion
+  };
+  for (const Tactic& tactic : tactics) {
+    aurora::Position position;
+    CHECK(position.setFromFEN(tactic.fen));
+    aurora::Search search;
+    const std::string move = aurora::toUci(search.start(position, tactic.depth));
+    if (move != tactic.best) std::cerr << tactic.fen << " played " << move << "\n";
+    CHECK(move == tactic.best);
+  }
+  std::cout << "[OK] Tactics\n";
+}
+
+void test_search_draws() {
+  aurora::Search search;
+  aurora::Position position;
+
+  // Neither side can win, whatever the piece values say.
+  CHECK(position.setFromFEN("4k3/8/8/8/8/8/8/3BK3 w - - 0 1"));
+  search.start(position, 6);
+  CHECK(search.getScore(position) == 0);
+
+  // A queen down, white saves itself with perpetual check.
+  CHECK(position.setFromFEN("3Q4/5pkp/8/8/8/7P/qr4PK/1r6 w - - 0 1"));
+  search.clear();
+  search.start(position, 10);
+  CHECK(search.getScore(position) == 0);
+
+  // One move before the fifty-move limit, with no capture, pawn move or mate.
+  CHECK(position.setFromFEN("7k/8/8/8/8/8/8/RK6 w - - 99 80"));
+  search.clear();
+  search.start(position, 4);
+  CHECK(search.getScore(position) == 0);
+
+  // ...but mate on the hundredth ply still wins.
+  CHECK(position.setFromFEN("7k/8/6K1/8/8/8/8/R7 w - - 99 80"));
+  search.clear();
+  CHECK(aurora::toUci(search.start(position, 4)) == "a1a8");
+  CHECK(search.getScore(position) == aurora::kScoreMate - 1);
+  std::cout << "[OK] Draw rules\n";
+}
+
+void test_stopped_search_leaves_clean_state() {
+  // Searches cut off at many different points must not poison the hash table:
+  // the mate has to be found afterwards, and every move returned must be legal.
+  aurora::Position position;
+  CHECK(position.setFromFEN(
+      "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4"));
+  const std::string fen = position.toFEN();
+  aurora::Search search;
+  for (std::uint64_t nodes = 1; nodes < 3000; nodes += 37) {
+    const aurora::Move move = search.start(position, 20, nodes);
+    CHECK(search.nodesSearched() <= nodes + 1);
+    CHECK(findMove(position, aurora::toUci(move)) == move);
+    CHECK(position.toFEN() == fen);
+    CHECK(position.verify());
+  }
+  CHECK(aurora::toUci(search.start(position, 3)) == "h5f7");
+
+  // A stop that arrives before the search starts is honoured.
+  search.prepare(false);
+  search.stop();
+  CHECK(search.start(position, 30) != aurora::kNullMove);
+  CHECK(search.nodesSearched() < 10);
+  search.prepare(false);
+  CHECK(aurora::toUci(search.start(position, 3)) == "h5f7");
+  std::cout << "[OK] Stopped searches leave clean state\n";
+}
+
+void test_time_limit() {
+  aurora::Position position;
+  CHECK(position.setFromFEN("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
+  aurora::Search search;
+  aurora::SearchLimits limits;
+  limits.hard_time_ms = 100;
+  const auto start = std::chrono::steady_clock::now();
+  search.start(position, limits);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(elapsed >= std::chrono::milliseconds(95));
+  CHECK(elapsed < std::chrono::milliseconds(1000));
+  std::cout << "[OK] Hard time limit\n";
 }
 
 }  // namespace
@@ -419,6 +525,11 @@ int main() {
   test_search_move_quality();
   test_search_quiescence();
   test_search_repetition_history();
+  test_search_is_deterministic();
+  test_search_tactics();
+  test_search_draws();
+  test_stopped_search_leaves_clean_state();
+  test_time_limit();
   
   std::cout << "\nAll search tests passed!\n";
   return 0;

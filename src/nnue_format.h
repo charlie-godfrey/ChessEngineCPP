@@ -4,6 +4,10 @@
 
 namespace aurora::nnue {
 
+// Largest activation the 32-bit inference sums can take: 512 inputs * 127 * 32767
+// is just below INT32_MAX.
+constexpr std::int32_t kMaxActivation = 127;
+
 struct NnueHeader {
   char magic[8];
   std::uint32_t version = 2;

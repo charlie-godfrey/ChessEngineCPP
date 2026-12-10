@@ -82,12 +82,6 @@ bool load_float_model(const std::string& path, FloatModel& model) {
   return static_cast<bool>(in);
 }
 
-std::int16_t quantize(float v, float scale) {
-  const float scaled = v * scale;
-  const float clamped = std::max(-32767.0f, std::min(32767.0f, scaled));
-  return static_cast<std::int16_t>(std::lrint(clamped));
-}
-
 std::int16_t quantize_with_stats(float v, float scale, std::size_t& clipped) {
   const float scaled = v * scale;
   if (scaled > 32767.0f || scaled < -32767.0f) {
@@ -244,6 +238,12 @@ int main(int argc, char** argv) {
   if (in_path.empty()) {
     std::cerr << "Usage: export --in <float_model> [--out <nnue.bin>] [--in-scale X] [--out-scale X]\n"
                  "             [--auto-scale --dataset <jsonl> --auto-max N --target-p95 X]\n";
+    return 1;
+  }
+
+  if (activation_max < 1 || activation_max > aurora::nnue::kMaxActivation) {
+    std::cerr << "--activation-max must be between 1 and " << aurora::nnue::kMaxActivation
+              << "; larger values overflow the engine's 32-bit sums\n";
     return 1;
   }
 

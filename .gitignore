@@ -1,0 +1,20 @@
+# Build output
+build/
+build-*/
+cmake-build-*/
+
+# Networks, checkpoints and training data
+*.bin
+*.nnue
+*.jsonl
+src/data/
+
+# Tuner output
+tuning_report*.json
+tuning_result*.json
+
+# Editors
+.cursor/
+.idea/
+.vscode/
+*.swp

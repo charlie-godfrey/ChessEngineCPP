@@ -112,7 +112,8 @@ constexpr int sign_step(int value) {
   return (value > 0) ? 1 : (value < 0 ? -1 : 0);
 }
 
-constexpr U64 line_mask(int from, int to) {
+// Squares from `from` to `to`, both included; empty when they do not share a line.
+constexpr U64 segment_mask(int from, int to) {
   const int f_from = from & 7;
   const int r_from = from >> 3;
   const int f_to = to & 7;
@@ -138,6 +139,27 @@ constexpr U64 line_mask(int from, int to) {
   return mask;
 }
 
+// The whole rank, file or diagonal through both squares, edge to edge.
+constexpr U64 line_mask(int from, int to) {
+  if (segment_mask(from, to) == 0ULL) {
+    return 0ULL;
+  }
+  const int step_f = sign_step((to & 7) - (from & 7));
+  const int step_r = sign_step((to >> 3) - (from >> 3));
+  U64 mask = 1ULL << from;
+  for (int dir = -1; dir <= 1; dir += 2) {
+    int f = (from & 7) + dir * step_f;
+    int r = (from >> 3) + dir * step_r;
+    while (f >= 0 && f < 8 && r >= 0 && r < 8) {
+      mask |= 1ULL << (r * 8 + f);
+      f += dir * step_f;
+      r += dir * step_r;
+    }
+  }
+  return mask;
+}
+
+// Squares strictly between `from` and `to`.
 constexpr U64 between_mask(int from, int to) {
   const int f_from = from & 7;
   const int r_from = from >> 3;
@@ -159,6 +181,16 @@ constexpr U64 between_mask(int from, int to) {
     r += step_r;
   }
   return mask;
+}
+
+constexpr std::array<std::array<U64, 64>, 64> make_segment_bb() {
+  std::array<std::array<U64, 64>, 64> table{};
+  for (int from = 0; from < 64; ++from) {
+    for (int to = 0; to < 64; ++to) {
+      table[from][to] = segment_mask(from, to);
+    }
+  }
+  return table;
 }
 
 constexpr std::array<std::array<U64, 64>, 64> make_line_bb() {
@@ -184,6 +216,7 @@ constexpr std::array<std::array<U64, 64>, 64> make_between_bb() {
 inline constexpr std::array<U64, 64> SquareBB = make_square_bb();
 inline constexpr std::array<U64, 8> FileBB = make_file_bb();
 inline constexpr std::array<U64, 8> RankBB = make_rank_bb();
+inline constexpr std::array<std::array<U64, 64>, 64> SegmentBB = make_segment_bb();
 inline constexpr std::array<std::array<U64, 64>, 64> LineBB = make_line_bb();
 inline constexpr std::array<std::array<U64, 64>, 64> BetweenBB = make_between_bb();
 
