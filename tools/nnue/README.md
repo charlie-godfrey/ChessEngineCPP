@@ -1,9 +1,15 @@
 # Training the NNUE evaluation
 
-The network has 768 inputs (piece, colour and square), one layer of 256 for each
+The network has 768 inputs (piece, colour and square), one layer of 512 for each
 side's view of the board, and a single output. `src/nnue_format.h` defines it once
 for the engine and these tools, and `aurora_eval_tests` checks that both compute
 the same score.
+
+The width is set when building, with `-DAURORA_NNUE_ACC_DIM=` (a multiple of 256),
+and the engine and trainer must be built with the same width. The built-in network
+is 512 wide. Against the earlier 256-wide network, trained on the same data for the
+same 2 billion positions, it scored +412 =285 -303 (+38 Elo, 19 to 56) at 2s+0.02s,
+despite evaluating at about half the speed.
 
 Everything runs on the CPU. Build in Release first:
 

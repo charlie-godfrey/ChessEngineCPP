@@ -195,6 +195,9 @@ void test_gradients() {
     checked.push_back(Model::kOutputAt + i);
     checked.push_back(Model::kOutputAt + nnue::kAccDim + i);
   }
+  const float centre = nnue_tools::forward(model, features, acc);
+  int mismatches = 0;
+  int kinks = 0;
   for (std::size_t i : checked) {
     constexpr float kStep = 1e-2f;
     const float original = model.values[i];
@@ -203,9 +206,22 @@ void test_gradients() {
     model.values[i] = original - kStep;
     const float below = nnue_tools::forward(model, features, acc);
     model.values[i] = original;
-    const float measured = (above - below) / (2 * kStep);
-    CHECK(std::abs(measured - gradient.values[i]) < 0.03f);
+    // A unit sitting exactly where its activation stops changing has a different
+    // slope on each side; the computed gradient must then match one of them.
+    const float rising = (above - centre) / kStep;
+    const float falling = (centre - below) / kStep;
+    const float computed = gradient.values[i];
+    const bool smooth = std::abs(rising - falling) < 0.03f;
+    if (smooth ? std::abs((rising + falling) / 2 - computed) >= 0.03f
+               : std::min(std::abs(rising - computed), std::abs(falling - computed)) >= 0.03f) {
+      std::cout << "  gradient " << i << ": computed " << computed << ", measured " << rising
+                << " above and " << falling << " below\n";
+      ++mismatches;
+    }
+    kinks += smooth ? 0 : 1;
   }
+  CHECK(mismatches == 0);
+  CHECK(kinks * 20 < static_cast<int>(checked.size()));  // Most points must be smooth.
   std::cout << "[OK] Training gradients\n";
 }
 
