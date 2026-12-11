@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace aurora {
@@ -73,7 +74,7 @@ class Search {
              int maxTimeMs = 0);
 
   int getScore(const Position& position) const;
-  std::uint64_t nodesSearched() const { return nodes_searched_; }
+  std::uint64_t nodesSearched() const;  // By all threads.
   void setParams(const SearchParams& params);
   const SearchParams& params() const { return params_; }
   std::vector<Move> getPV(const Position& position) const;
@@ -92,11 +93,23 @@ class Search {
     pondering_ = false;
   }
 
-  void resizeTT(std::size_t mb) { tt_.resize(mb); }
+  // Not while a search is running.
+  void setThreads(int count);
+  void resizeTT(std::size_t mb) { tt_->resize(mb); }
   // Forget everything learned from earlier searches.
   void clear();
 
  private:
+  explicit Search(std::shared_ptr<TranspositionTable> tt);  // A helper thread's search.
+  Move iterate(Position& position, const SearchLimits& limits, int first_depth);
+  void clearHistories();
+  // Only this thread writes the counter, so it needs no read-modify-write.
+  std::uint64_t countNode() {
+    const std::uint64_t nodes = nodes_searched_.load(std::memory_order_relaxed) + 1;
+    nodes_searched_.store(nodes, std::memory_order_relaxed);
+    return nodes;
+  }
+
   using Clock = std::chrono::steady_clock;
   struct ScoredMove {
     Move move;
@@ -117,14 +130,33 @@ class Search {
   static constexpr int kLmrMaxDepth = 64;
   static constexpr int kLmrMaxMoves = 64;
   std::array<std::array<int, kLmrMaxMoves>, kLmrMaxDepth> lmr_table_{};
-  std::array<int, kMaxDepth> eval_stack_{};
+
+  // What the search knows about each position on the current line.
+  struct Stack {
+    int static_eval = 0;
+    Move move = kNullMove;      // Played from here; kNullMove for a null move.
+    Move excluded = kNullMove;  // Left out while testing whether it is singular.
+  };
+  std::array<Stack, kMaxPly> stack_{};
+
+  // How good a quiet move [piece][to] was after an earlier move [piece][to].
+  using PieceTo = std::array<std::array<std::int16_t, 64>, 12>;
+  std::vector<std::array<PieceTo, 64>> continuation_;
+
+  // How far off the static evaluation has been, by side to move and by features
+  // of the position: the pawns, White's pieces and Black's pieces.
+  static constexpr std::size_t kCorrectionSize = 16384;
+  static constexpr int kCorrectionMax = 1024;
+  using CorrectionTable = std::array<std::array<std::int16_t, kCorrectionSize>, 2>;
+  std::vector<CorrectionTable> correction_;
 
   // Keys of every position before the current one, from the game and then from
   // the line being searched.
   std::vector<ZobristKey> key_history_;
 
-  TranspositionTable tt_;
-  std::uint64_t nodes_searched_ = 0;
+  std::shared_ptr<TranspositionTable> tt_;
+  std::vector<std::unique_ptr<Search>> helpers_;
+  std::atomic<std::uint64_t> nodes_searched_{0};
   ZobristKey last_score_key_ = 0;
   int last_completed_score_ = 0;
   Move root_best_move_ = kNullMove;
@@ -138,6 +170,7 @@ class Search {
   // Looking for a mate in n: no pruning or reductions, which can miss quiet moves
   // and zugzwang.
   bool full_width_ = false;
+  int root_depth_ = 0;  // Of the current iteration.
   // Set once this search must unwind. Scores returned after that are meaningless
   // and must not reach the hash table or the move-ordering tables.
   bool aborted_ = false;
@@ -160,7 +193,11 @@ class Search {
   static int scoreTactical(Move move, int see_score);
   void startNewSearch();
   void buildLmrTable();
-  void updateHistory(Color color, Move move, int bonus);
+  void updateQuietHistories(Color color, Move move, int bonus, int ply);
+  int quietHistory(Color color, Move move, int ply) const;
+  std::array<std::size_t, 3> correctionSlots(const Position& position) const;
+  int evaluateCorrected(const Position& position) const;
+  void updateCorrection(const Position& position, int difference, int depth);
   void updateCaptureHistory(Move move, int depth);
   void updateCutoffTables(Color color, Move move, Move prev_move, int depth, int ply);
   int elapsedMs() const;  // As the time limits see it.

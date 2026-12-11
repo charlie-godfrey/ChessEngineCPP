@@ -122,15 +122,20 @@ const Accumulator& current_accumulator(const Position& position, NnueState& stat
 }
 
 // Sum of weight * clamp(value, 0, kQA)^2. clamped * weight fits 16 bits, which lets
-// the compiler use its fastest multiply-and-add instructions.
-std::int32_t activate(const Side& values, const Side& weights) {
-  std::int32_t sum = 0;
-  for (int i = 0; i < kAccDim; ++i) {
-    const std::int16_t clamped = std::clamp<std::int16_t>(values[i], 0, kQA);
-    const std::int16_t product = static_cast<std::int16_t>(clamped * weights[i]);
-    sum += product * clamped;
+// the compiler use its fastest multiply-and-add instructions. Each block of 256
+// fits 32 bits: 256 * 255 * (255 * 128) < 2^31.
+std::int64_t activate(const Side& values, const Side& weights) {
+  std::int64_t total = 0;
+  for (int block = 0; block < kAccDim; block += 256) {
+    std::int32_t sum = 0;
+    for (int i = block; i < block + 256; ++i) {
+      const std::int16_t clamped = std::clamp<std::int16_t>(values[i], 0, kQA);
+      const std::int16_t product = static_cast<std::int16_t>(clamped * weights[i]);
+      sum += product * clamped;
+    }
+    total += sum;
   }
-  return sum;
+  return total;
 }
 
 bool within(const std::int16_t* values, std::size_t count, int limit) {
@@ -229,10 +234,8 @@ void pop(NnueState& state) {
 int evaluate(const Position& position) {
   const Accumulator& acc = current_accumulator(position, position.nnue_state());
   const int stm = static_cast<int>(position.side_to_move());
-  // Each half stays within 32 bits: 256 * 255 * (255 * 128) < 2^31.
-  const std::int64_t sum =
-      static_cast<std::int64_t>(activate(acc.values[stm], g_network->output_weights[0])) +
-      activate(acc.values[stm ^ 1], g_network->output_weights[1]);
+  const std::int64_t sum = activate(acc.values[stm], g_network->output_weights[0]) +
+                           activate(acc.values[stm ^ 1], g_network->output_weights[1]);
   const std::int64_t score =
       (sum / kQA + g_network->output_bias) * kScoreScale / (kQA * kQB);
   const int clamped = static_cast<int>(std::clamp<std::int64_t>(score, -kMaxScore, kMaxScore));

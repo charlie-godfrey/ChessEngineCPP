@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -12,20 +13,46 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// Drives the engine the way a GUI would. Output may only be read while no search
-// is running, so every helper ends with "stop" unless the search has finished.
+// Collects the engine's output; safe to read while the search thread writes.
+class LockedBuffer : public std::stringbuf {
+ public:
+  std::string take() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string text = str();
+    str("");
+    return text;
+  }
+  bool has(const std::string& part) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return str().find(part) != std::string::npos;
+  }
+
+ protected:
+  std::streamsize xsputn(const char* text, std::streamsize count) override {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return std::stringbuf::xsputn(text, count);
+  }
+  int_type overflow(int_type c) override {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return std::stringbuf::overflow(c);
+  }
+
+ private:
+  std::recursive_mutex mutex_;  // xsputn may call overflow.
+};
+
+// Drives the engine the way a GUI would.
 struct Session {
   std::istringstream in;
-  std::ostringstream out;
+  LockedBuffer buffer;
+  std::ostream out{&buffer};
   aurora::Uci uci{in, out};
 
   void send(const std::string& line) { uci.handleCommand(line); }
 
   std::string stopAndRead() {
     send("stop");
-    std::string text = out.str();
-    out.str("");
-    return text;
+    return buffer.take();
   }
 };
 
@@ -128,6 +155,23 @@ void test_go_limits() {
   std::cout << "[OK] go nodes, searchmoves and mate\n";
 }
 
+void test_low_clock() {
+  // Each move must leave time for the GUI, however little is left.
+  Session session;
+  session.send("setoption name Move Overhead value 20");
+  for (int left : {15, 25, 40, 100}) {
+    [[maybe_unused]] const auto start = Clock::now();
+    session.send("go wtime " + std::to_string(left) + " btime 1000 winc 10");
+    while (!session.buffer.has("bestmove")) sleepMs(1);
+    // Checked builds run many times slower, so only optimised ones are timed.
+#if defined(NDEBUG) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+    CHECK(msSince(start) < left);
+#endif
+    session.stopAndRead();
+  }
+  std::cout << "[OK] Moves in time with a low clock\n";
+}
+
 void test_info_lines() {
   Session session;
   session.send("go depth 5");
@@ -180,6 +224,31 @@ void test_options_during_search() {
   std::cout << "[OK] setoption waits for the search to end\n";
 }
 
+void test_threads() {
+  Session session;
+  session.send("setoption name Threads value 4");
+  session.send("position fen kbK5/pp6/1P6/8/8/8/8/R7 w - - 0 1");
+  session.send("go mate 2");
+  sleepMs(1000);
+  CHECK(bestMove(session.stopAndRead()) == "a1a6");
+
+  session.send("position fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
+  for (int i = 0; i < 20; ++i) {
+    session.send("go infinite");
+    if (i % 2) sleepMs(10);
+    CHECK(count(session.stopAndRead(), "bestmove ") == 1);
+  }
+  session.send("setoption name Hash value 1");  // Small enough to fight over.
+  session.send("go movetime 500");
+  session.send("isready");
+  sleepMs(700);
+  session.send("setoption name Threads value 1");
+  session.send("go depth 5");
+  sleepMs(300);
+  CHECK(count(session.stopAndRead(), "bestmove ") == 2);
+  std::cout << "[OK] Several threads\n";
+}
+
 void test_nnue_options() {
   Session session;
   const auto depthOneScore = [&] {
@@ -212,9 +281,11 @@ int main() {
   test_infinite_waits_for_stop();
   test_ponder();
   test_go_limits();
+  test_low_clock();
   test_info_lines();
   test_bad_positions();
   test_options_during_search();
+  test_threads();
   test_nnue_options();
   std::cout << "\nAll UCI tests passed!\n";
   return 0;

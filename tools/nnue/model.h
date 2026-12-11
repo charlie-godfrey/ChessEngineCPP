@@ -42,7 +42,7 @@ struct Model {
   void randomise(std::uint32_t seed) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> feature_weight(0.0f, 1.0f / std::sqrt(768.0f));
-    std::normal_distribution<float> output_weight(0.0f, 1.0f / std::sqrt(512.0f));
+    std::normal_distribution<float> output_weight(0.0f, 1.0f / std::sqrt(2.0f * nnue::kAccDim));
     std::fill(values.begin(), values.end(), 0.0f);
     for (std::size_t i = 0; i < kFeatureWeights; ++i) values[i] = feature_weight(rng);
     for (std::size_t i = kOutputAt; i < kOutputBiasAt; ++i) values[i] = output_weight(rng);

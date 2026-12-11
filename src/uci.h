@@ -45,6 +45,7 @@ class Uci {
   Position position_;
   Search search_;
   bool debug_ = false;
+  int move_overhead_ms_ = 10;  // Kept in reserve on every move.
   std::vector<ZobristKey> game_keys_;
 
   std::thread search_thread_;

@@ -489,19 +489,15 @@ std::vector<ParamSpec> build_eval_specs(EvalParams& ep) {
 }
 
 std::vector<ParamSpec> build_search_specs(SearchParams& sp) {
-  return {
-    {"aspiration_window",         ParamType::Int,    &sp.aspiration_window,         nullptr, 5,   100,  3},
-    {"delta_margin",              ParamType::Int,    &sp.delta_margin,              nullptr, 50,  500, 15},
-    {"futility_margin_per_depth", ParamType::Int,    &sp.futility_margin_per_depth, nullptr, 50,  400, 15},
-    {"probcut_margin_base",       ParamType::Int,    &sp.probcut_margin_base,       nullptr, 50,  500, 15},
-    {"probcut_margin_scale",      ParamType::Int,    &sp.probcut_margin_scale,      nullptr, 10,  150,  5},
-    {"null_reduction_base",       ParamType::Int,    &sp.null_reduction_base,       nullptr, 1,    6,  1},
-    {"null_reduction_extra",      ParamType::Int,    &sp.null_reduction_extra,      nullptr, 0,    3,  1},
-    {"lmp_base",                  ParamType::Int,    &sp.lmp_base,                  nullptr, 0,    8,  1},
-    {"lmp_depth_sq_coeff",        ParamType::Int,    &sp.lmp_depth_sq_coeff,        nullptr, 0,    3,  1},
-    {"lmr_divisor",               ParamType::Double, nullptr, &sp.lmr_divisor,                 1.5, 4.0, 0.1},
-    {"singular_margin",           ParamType::Int,    &sp.singular_margin,           nullptr, 30,  500, 15},
-  };
+  std::vector<ParamSpec> specs;
+  for (const SearchParamInfo& info : searchParamList()) {
+    if (info.step > 0) {
+      specs.push_back({info.name, ParamType::Int, &(sp.*info.value), nullptr,
+                       static_cast<double>(info.min), static_cast<double>(info.max),
+                       static_cast<double>(info.step)});
+    }
+  }
+  return specs;
 }
 
 // ---------------------------------------------------------------------------

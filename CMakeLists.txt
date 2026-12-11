@@ -11,6 +11,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(AURORA_ENABLE_LTO "Enable link-time optimization" OFF)
+option(AURORA_TUNE "Offer the search parameters as UCI options" OFF)
+set(AURORA_NNUE_ACC_DIM 256 CACHE STRING "Width of each side of the NNUE network")
+set(AURORA_NETWORK ${CMAKE_CURRENT_SOURCE_DIR}/networks/aurora.nnue CACHE FILEPATH
+    "Network built into the engine; must match AURORA_NNUE_ACC_DIM")
 option(AURORA_MARCH_NATIVE "Enable -march=native (GCC/Clang)" OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -36,7 +40,6 @@ endif()
 find_package(Threads REQUIRED)
 
 # The default network is compiled into the engine.
-set(AURORA_NETWORK ${CMAKE_CURRENT_SOURCE_DIR}/networks/aurora.nnue)
 set(AURORA_NETWORK_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/default_network.cpp)
 add_custom_command(
   OUTPUT ${AURORA_NETWORK_SOURCE}
@@ -70,6 +73,10 @@ target_include_directories(aurora_engine PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(aurora_engine PUBLIC Threads::Threads)
+target_compile_definitions(aurora_engine PUBLIC AURORA_NNUE_ACC_DIM=${AURORA_NNUE_ACC_DIM})
+if(AURORA_TUNE)
+  target_compile_definitions(aurora_engine PRIVATE AURORA_TUNE)
+endif()
 
 add_executable(aurora_cli src/aurora_cli.cpp)
 target_link_libraries(aurora_cli PRIVATE aurora_engine)
@@ -85,6 +92,9 @@ target_link_libraries(uci PRIVATE aurora_engine)
 
 add_executable(tuner tools/tuner.cpp)
 target_link_libraries(tuner PRIVATE aurora_engine)
+
+add_executable(spsa tools/spsa.cpp)
+target_link_libraries(spsa PRIVATE aurora_engine)
 
 add_executable(nnue_sample tools/nnue/sample.cpp)
 target_link_libraries(nnue_sample PRIVATE aurora_engine)

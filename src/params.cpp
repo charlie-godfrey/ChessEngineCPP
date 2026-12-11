@@ -31,18 +31,6 @@ bool parse_int_at(const std::string& json, std::size_t start, int& value) {
   return true;
 }
 
-bool parse_double_at(const std::string& json, std::size_t start, double& value) {
-  while (start < json.size() && std::isspace(static_cast<unsigned char>(json[start]))) {
-    ++start;
-  }
-  if (start >= json.size() || (json[start] != '-' && !std::isdigit(static_cast<unsigned char>(json[start])))) {
-    return false;
-  }
-  char* endptr = nullptr;
-  value = std::strtod(json.c_str() + start, &endptr);
-  return endptr != nullptr;
-}
-
 bool extract_int(const std::string& json, const std::string& key, int& out) {
   std::size_t pos = 0;
   if (!find_key(json, key, pos)) {
@@ -53,18 +41,6 @@ bool extract_int(const std::string& json, const std::string& key, int& out) {
     return false;
   }
   return parse_int_at(json, pos + 1, out);
-}
-
-bool extract_double(const std::string& json, const std::string& key, double& out) {
-  std::size_t pos = 0;
-  if (!find_key(json, key, pos)) {
-    return false;
-  }
-  pos = json.find(':', pos);
-  if (pos == std::string::npos) {
-    return false;
-  }
-  return parse_double_at(json, pos + 1, out);
 }
 
 template <std::size_t N>
@@ -110,29 +86,48 @@ void write_int_array(std::ostringstream& out, const std::string& key, const std:
 
 }  // namespace
 
+const std::vector<SearchParamInfo>& searchParamList() {
+  using P = SearchParams;
+  static const std::vector<SearchParamInfo> list = {
+    {"aspiration_window", &P::aspiration_window, 5, 100, 5},
+    {"rfp_max_depth", &P::rfp_max_depth, 0, 16, 0},
+    {"rfp_margin", &P::rfp_margin, 20, 200, 12},
+    {"razor_margin", &P::razor_margin, 100, 600, 40},
+    {"futility_margin_per_depth", &P::futility_margin_per_depth, 40, 400, 25},
+    {"probcut_margin", &P::probcut_margin, 60, 600, 40},
+    {"null_reduction_base", &P::null_reduction_base, 1, 6, 0},
+    {"null_reduction_extra", &P::null_reduction_extra, 0, 3, 0},
+    {"null_reduction_depth_threshold", &P::null_reduction_depth_threshold, 3, 12, 0},
+    {"lmp_base", &P::lmp_base, 0, 12, 1},
+    {"lmp_depth_sq_coeff", &P::lmp_depth_sq_coeff, 0, 3, 0},
+    {"lmr_min_depth", &P::lmr_min_depth, 2, 5, 0},
+    {"lmr_move_threshold", &P::lmr_move_threshold, 1, 5, 0},
+    {"lmr_base", &P::lmr_base, 0, 200, 15},
+    {"lmr_divisor", &P::lmr_divisor, 120, 400, 15},
+    {"lmr_history_divisor", &P::lmr_history_divisor, 1500, 20000, 800},
+    {"singular_margin", &P::singular_margin, 4, 120, 6},
+    {"check_extension", &P::check_extension, 0, 1, 0},
+    {"history_bonus", &P::history_bonus, 20, 400, 20},
+    {"history_bonus_max", &P::history_bonus_max, 200, 4000, 200},
+    {"correction_weight", &P::correction_weight, 0, 120, 6},
+    {"delta_margin", &P::delta_margin, 20, 500, 25},
+    {"quiescence_max_depth", &P::quiescence_max_depth, 4, 32, 0},
+    {"q_check_extension", &P::q_check_extension, 0, 1, 0},
+    {"q_extension_margin", &P::q_extension_margin, 0, 8, 0},
+    {"q_promo_extension", &P::q_promo_extension, 0, 1, 0},
+  };
+  return list;
+}
+
 std::string engineParamsToJson(const EngineParams& params) {
   std::ostringstream out;
   out << "{";
   out << "\"search\":{";
-  out << "\"aspiration_window\":" << params.search.aspiration_window << ",";
-  out << "\"quiescence_max_depth\":" << params.search.quiescence_max_depth << ",";
-  out << "\"delta_margin\":" << params.search.delta_margin << ",";
-  out << "\"futility_margin_per_depth\":" << params.search.futility_margin_per_depth << ",";
-  out << "\"probcut_margin_base\":" << params.search.probcut_margin_base << ",";
-  out << "\"probcut_margin_scale\":" << params.search.probcut_margin_scale << ",";
-  out << "\"null_reduction_base\":" << params.search.null_reduction_base << ",";
-  out << "\"null_reduction_extra\":" << params.search.null_reduction_extra << ",";
-  out << "\"null_reduction_depth_threshold\":" << params.search.null_reduction_depth_threshold << ",";
-  out << "\"lmp_base\":" << params.search.lmp_base << ",";
-  out << "\"lmp_depth_sq_coeff\":" << params.search.lmp_depth_sq_coeff << ",";
-  out << "\"lmr_min_depth\":" << params.search.lmr_min_depth << ",";
-  out << "\"lmr_move_threshold\":" << params.search.lmr_move_threshold << ",";
-  out << "\"lmr_divisor\":" << params.search.lmr_divisor << ",";
-  out << "\"singular_margin\":" << params.search.singular_margin << ",";
-  out << "\"check_extension\":" << params.search.check_extension << ",";
-  out << "\"q_check_extension\":" << params.search.q_check_extension << ",";
-  out << "\"q_extension_margin\":" << params.search.q_extension_margin << ",";
-  out << "\"q_promo_extension\":" << params.search.q_promo_extension;
+  const char* separator = "";
+  for (const SearchParamInfo& info : searchParamList()) {
+    out << separator << "\"" << info.name << "\":" << params.search.*info.value;
+    separator = ",";
+  }
   out << "},\"eval\":{";
   out << "\"tempo_bonus\":" << params.eval.tempo_bonus << ",";
   write_int_array(out, "piece_value_mg", params.eval.piece_value_mg); out << ",";
@@ -184,28 +179,11 @@ std::string engineParamsToJson(const EngineParams& params) {
 
 bool parseEngineParamsJson(const std::string& json, EngineParams& out) {
   bool any = false;
-  auto& sp = out.search;
+  for (const SearchParamInfo& info : searchParamList()) {
+    any |= extract_int(json, info.name, out.search.*info.value);
+  }
   auto& ep = out.eval;
 
-  any |= extract_int(json, "aspiration_window", sp.aspiration_window);
-  any |= extract_int(json, "quiescence_max_depth", sp.quiescence_max_depth);
-  any |= extract_int(json, "delta_margin", sp.delta_margin);
-  any |= extract_int(json, "futility_margin_per_depth", sp.futility_margin_per_depth);
-  any |= extract_int(json, "probcut_margin_base", sp.probcut_margin_base);
-  any |= extract_int(json, "probcut_margin_scale", sp.probcut_margin_scale);
-  any |= extract_int(json, "null_reduction_base", sp.null_reduction_base);
-  any |= extract_int(json, "null_reduction_extra", sp.null_reduction_extra);
-  any |= extract_int(json, "null_reduction_depth_threshold", sp.null_reduction_depth_threshold);
-  any |= extract_int(json, "lmp_base", sp.lmp_base);
-  any |= extract_int(json, "lmp_depth_sq_coeff", sp.lmp_depth_sq_coeff);
-  any |= extract_int(json, "lmr_min_depth", sp.lmr_min_depth);
-  any |= extract_int(json, "lmr_move_threshold", sp.lmr_move_threshold);
-  any |= extract_double(json, "lmr_divisor", sp.lmr_divisor);
-  any |= extract_int(json, "singular_margin", sp.singular_margin);
-  any |= extract_int(json, "check_extension", sp.check_extension);
-  any |= extract_int(json, "q_check_extension", sp.q_check_extension);
-  any |= extract_int(json, "q_extension_margin", sp.q_extension_margin);
-  any |= extract_int(json, "q_promo_extension", sp.q_promo_extension);
 
   any |= extract_int(json, "tempo_bonus", ep.tempo_bonus);
   any |= extract_int_array(json, "piece_value_mg", ep.piece_value_mg);

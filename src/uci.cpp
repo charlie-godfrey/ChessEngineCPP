@@ -18,6 +18,9 @@ namespace aurora {
 
 namespace {
 
+constexpr int kMaxThreads = 256;
+constexpr int kDefaultMoveOverhead = 10;
+
 // Finds the legal move written as `text`, or kNullMove.
 Move parseLegalMove(const Position& position, const std::string& text) {
   MoveList legal_moves;
@@ -142,9 +145,19 @@ void Uci::handleUci() {
   send("id name Aurora");
   send("id author Aurora Team");
   send("option name Hash type spin default 64 min 1 max 4096");
+  send("option name Threads type spin default 1 min 1 max " + std::to_string(kMaxThreads));
+  send("option name Move Overhead type spin default " + std::to_string(kDefaultMoveOverhead) +
+       " min 0 max 5000");
   send("option name Ponder type check default false");
   send("option name UseNNUE type check default true");
   send("option name NNUEFile type string default <empty>");
+#ifdef AURORA_TUNE
+  for (const SearchParamInfo& info : searchParamList()) {
+    send(std::string("option name ") + info.name + " type spin default " +
+         std::to_string(search_.params().*info.value) + " min " + std::to_string(info.min) +
+         " max " + std::to_string(info.max));
+  }
+#endif
   send("uciok");
 }
 
@@ -249,13 +262,14 @@ void Uci::handleGo(std::istringstream& iss) {
     if (movetime > 0) {
       limits.hard_time_ms = movetime;  // No soft limit: use all of it.
     } else if (has_clock[us]) {
-      const int remaining = std::max(1, time_left[us]);
+      // Leave time for messages to and from the GUI on every move.
+      const int remaining = std::max(1, time_left[us] - move_overhead_ms_);
       const int moves_left = movestogo > 0 ? movestogo : 30;
       // Never plan to use more than a third of what is left.
-      const int target = std::max(
-          10, std::min(remaining / moves_left + increment[us] * 3 / 4, remaining / 3));
+      const int target =
+          std::max(1, std::min(remaining / moves_left + increment[us] * 3 / 4, remaining / 3));
       limits.soft_time_ms = target;
-      limits.hard_time_ms = std::max(10, std::min(target * 3, remaining - 50));
+      limits.hard_time_ms = std::max(1, std::min(target * 3, remaining * 3 / 4));
     } else if (!depth_set && limits.max_nodes == 0 && limits.mate_in <= 0 && !ponder) {
       limits.max_depth = 6;  // A bare "go".
     }
@@ -310,6 +324,16 @@ void Uci::handleSetOption(std::istringstream& iss) {
     }
   }
 
+#ifdef AURORA_TUNE
+  for (const SearchParamInfo& info : searchParamList()) {
+    if (name == info.name) {
+      SearchParams params = search_.params();
+      try { params.*info.value = std::stoi(value); } catch (...) { return; }
+      search_.setParams(params);
+      return;
+    }
+  }
+#endif
   if (name == "Hash") {
     int mb = 64;
     try { mb = std::stoi(value); } catch (...) {}
@@ -317,6 +341,14 @@ void Uci::handleSetOption(std::istringstream& iss) {
     if (mb > 4096) mb = 4096;
     search_.resizeTT(static_cast<std::size_t>(mb));
     send("info string Hash set to " + std::to_string(mb) + " MB");
+  } else if (name == "Move Overhead") {
+    try { move_overhead_ms_ = std::clamp(std::stoi(value), 0, 5000); } catch (...) {}
+  } else if (name == "Threads") {
+    int threads = 1;
+    try { threads = std::stoi(value); } catch (...) {}
+    threads = std::clamp(threads, 1, kMaxThreads);
+    search_.setThreads(threads);
+    send("info string Using " + std::to_string(threads) + (threads == 1 ? " thread" : " threads"));
   } else if (name == "UseNNUE") {
     std::string lower = value;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });

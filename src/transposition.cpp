@@ -33,11 +33,34 @@ void TranspositionTable::resize(std::size_t mb) {
   generation_ = 0;
 }
 
+TranspositionTable::Contents TranspositionTable::read(const Slot& slot) {
+  const std::uint32_t check = slot.check.load(std::memory_order_relaxed);
+  const std::uint32_t move = slot.move.load(std::memory_order_relaxed);
+  const std::uint32_t data = slot.data.load(std::memory_order_relaxed);
+  return {check ^ move ^ data,
+          move,
+          static_cast<std::int16_t>(data & 0xffff),
+          static_cast<std::int8_t>(data >> 16 & 0xff),
+          static_cast<BoundType>(data >> 24 & 3),
+          static_cast<std::uint8_t>(data >> 26)};
+}
+
+void TranspositionTable::write(Slot& slot, const Contents& contents) {
+  const std::uint32_t data = static_cast<std::uint16_t>(contents.score) |
+                             static_cast<std::uint32_t>(static_cast<std::uint8_t>(contents.depth)) << 16 |
+                             static_cast<std::uint32_t>(contents.bound) << 24 |
+                             static_cast<std::uint32_t>(contents.generation) << 26;
+  slot.check.store(contents.key_high ^ contents.best_move ^ data, std::memory_order_relaxed);
+  slot.move.store(contents.best_move, std::memory_order_relaxed);
+  slot.data.store(data, std::memory_order_relaxed);
+}
+
 bool TranspositionTable::probe(ZobristKey key, TTEntry& entry) const {
   const std::uint32_t key_high = high_half(key);
   for (const Slot& slot : buckets_[key & index_mask_].slots) {
-    if (slot.key_high == key_high && slot.bound() != BoundType::None) {
-      entry = {slot.best_move, slot.score, slot.depth, slot.bound()};
+    const Contents found = read(slot);
+    if (found.key_high == key_high && found.bound != BoundType::None) {
+      entry = {found.best_move, found.score, found.depth, found.bound};
       return true;
     }
   }
@@ -51,19 +74,21 @@ void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int dep
   int lowest_value = INT_MAX;
 
   for (Slot& slot : buckets_[key & index_mask_].slots) {
-    if (slot.bound() == BoundType::None) {
+    Contents old = read(slot);
+    if (old.bound == BoundType::None) {
       target = &slot;
       break;
     }
 
     // Same position: never let a shallower result (such as one from quiescence)
     // replace a deeper one, or a missing move replace a known one.
-    if (slot.key_high == key_high) {
+    if (old.key_high == key_high) {
       if (bestMove == kNullMove) {
-        bestMove = slot.best_move;
+        bestMove = old.best_move;
       }
-      if (depth < slot.depth) {
-        slot.best_move = bestMove;
+      if (depth < old.depth) {
+        old.best_move = bestMove;
+        write(slot, old);
         return;
       }
       target = &slot;
@@ -71,25 +96,27 @@ void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int dep
     }
 
     // Otherwise evict old entries first, then shallow ones.
-    int value = slot.depth * 4;
-    if (slot.generation() == generation_) value += 256;
-    if (slot.bound() == BoundType::Exact) value += 128;
+    int value = old.depth * 4;
+    if (old.generation == generation_) value += 256;
+    if (old.bound == BoundType::Exact) value += 128;
     if (value < lowest_value) {
       lowest_value = value;
       target = &slot;
     }
   }
 
-  target->key_high = key_high;
-  target->best_move = bestMove;
-  target->score = static_cast<std::int16_t>(std::clamp(score, -32000, 32000));
-  target->depth = static_cast<std::int8_t>(std::clamp(depth, -127, 127));
-  target->bound_and_generation =
-      static_cast<std::uint8_t>(static_cast<int>(bound) | (generation_ << 2));
+  write(*target, {key_high, bestMove, static_cast<std::int16_t>(std::clamp(score, -32000, 32000)),
+                  static_cast<std::int8_t>(std::clamp(depth, -127, 127)), bound, generation_});
 }
 
 void TranspositionTable::clear() {
-  std::fill_n(buckets_.get(), num_buckets_, Bucket{});
+  for (std::size_t i = 0; i < num_buckets_; ++i) {
+    for (Slot& slot : buckets_[i].slots) {
+      slot.check.store(0, std::memory_order_relaxed);
+      slot.move.store(kNullMove, std::memory_order_relaxed);
+      slot.data.store(0, std::memory_order_relaxed);
+    }
+  }
   generation_ = 0;
 }
 
@@ -98,7 +125,8 @@ int TranspositionTable::hashfull() const {
   std::size_t used = 0;
   for (std::size_t i = 0; i < sample; ++i) {
     for (const Slot& slot : buckets_[i].slots) {
-      used += slot.bound() != BoundType::None && slot.generation() == generation_;
+      const Contents found = read(slot);
+      used += found.bound != BoundType::None && found.generation == generation_;
     }
   }
   return static_cast<int>(used * 1000 / (sample * kBucketSize));

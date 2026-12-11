@@ -16,7 +16,12 @@
 namespace aurora::nnue {
 
 constexpr int kFeatureDim = 12 * 64;
-constexpr int kAccDim = 256;
+// Set by the AURORA_NNUE_ACC_DIM build option; a multiple of 256.
+#ifndef AURORA_NNUE_ACC_DIM
+#define AURORA_NNUE_ACC_DIM 256
+#endif
+constexpr int kAccDim = AURORA_NNUE_ACC_DIM;
+static_assert(kAccDim > 0 && kAccDim % 256 == 0);
 
 constexpr int kQA = 255;
 constexpr int kQB = 64;

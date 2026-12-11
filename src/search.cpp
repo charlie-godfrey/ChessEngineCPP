@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <thread>
 #include <utility>
 
 namespace aurora {
@@ -76,7 +77,10 @@ void pick_best(ScoredMove* moves, int count, int i) {
 
 }  // namespace
 
-Search::Search() {
+Search::Search() : Search(std::make_shared<TranspositionTable>()) {}
+
+Search::Search(std::shared_ptr<TranspositionTable> tt)
+    : continuation_(12), correction_(3), tt_(std::move(tt)) {
   buildLmrTable();
 }
 
@@ -85,23 +89,48 @@ Search::~Search() = default;
 void Search::setParams(const SearchParams& params) {
   params_ = params;
   buildLmrTable();
+  for (auto& helper : helpers_) helper->setParams(params);
+}
+
+void Search::setThreads(int count) {
+  helpers_.resize(static_cast<std::size_t>(std::max(1, count) - 1));
+  for (auto& helper : helpers_) {
+    if (!helper) {
+      helper.reset(new Search(tt_));
+      helper->setParams(params_);
+    }
+  }
+}
+
+std::uint64_t Search::nodesSearched() const {
+  std::uint64_t total = nodes_searched_.load(std::memory_order_relaxed);
+  for (const auto& helper : helpers_) total += helper->nodesSearched();
+  return total;
 }
 
 void Search::buildLmrTable() {
   for (int d = 1; d < kLmrMaxDepth; ++d) {
     for (int m = 1; m < kLmrMaxMoves; ++m) {
       lmr_table_[d][m] =
-          static_cast<int>(0.75 + std::log(d) * std::log(m) / params_.lmr_divisor);
+          static_cast<int>(params_.lmr_base / 100.0 +
+                           std::log(d) * std::log(m) * 100.0 / params_.lmr_divisor);
     }
   }
 }
 
 void Search::clear() {
-  tt_.clear();
+  tt_->clear();
+  clearHistories();
+  for (auto& helper : helpers_) helper->clearHistories();
+}
+
+void Search::clearHistories() {
   killers_ = {};
   history_ = {};
   countermove_ = {};
   capture_history_ = {};
+  std::fill(continuation_.begin(), continuation_.end(), std::array<PieceTo, 64>{});
+  std::fill(correction_.begin(), correction_.end(), CorrectionTable{});
   last_score_valid_ = false;
 }
 
@@ -117,16 +146,82 @@ void Search::startNewSearch() {
       for (int& v : victims) v /= 2;
     }
   }
-  tt_.newSearch();
   nodes_searched_ = 0;
   aborted_ = false;
+  stack_ = {};
 }
 
-void Search::updateHistory(Color color, Move move, int bonus) {
-  static constexpr int kHistoryMax = 8192;
-  int& entry = history_[static_cast<int>(color)][square_index(from_square(move)) * 64 +
-                                                 square_index(to_square(move))];
-  entry = std::clamp(entry + bonus, -kHistoryMax, kHistoryMax);
+namespace {
+// Moves an entry towards +-limit, more slowly the closer it already is.
+template <typename Entry>
+void nudge(Entry& entry, int bonus, int limit) {
+  bonus = std::clamp(bonus, -limit, limit);
+  entry = static_cast<Entry>(entry + bonus - entry * std::abs(bonus) / limit);
+}
+constexpr int kHistoryLimit = 8192;
+}  // namespace
+
+void Search::updateQuietHistories(Color color, Move move, int bonus, int ply) {
+  nudge(history_[static_cast<int>(color)][square_index(from_square(move)) * 64 +
+                                          square_index(to_square(move))],
+        bonus, kHistoryLimit);
+  for (int back = 1; back <= 2 && back <= ply; ++back) {
+    const Move earlier = stack_[ply - back].move;
+    if (earlier == kNullMove) continue;
+    nudge(continuation_[static_cast<int>(moved_piece(earlier))][square_index(to_square(earlier))]
+                       [static_cast<int>(moved_piece(move))][square_index(to_square(move))],
+          bonus, kHistoryLimit);
+  }
+}
+
+int Search::quietHistory(Color color, Move move, int ply) const {
+  int total = history_[static_cast<int>(color)][square_index(from_square(move)) * 64 +
+                                                square_index(to_square(move))];
+  for (int back = 1; back <= 2 && back <= ply; ++back) {
+    const Move earlier = stack_[ply - back].move;
+    if (earlier == kNullMove) continue;
+    total += continuation_[static_cast<int>(moved_piece(earlier))]
+                          [square_index(to_square(earlier))][static_cast<int>(moved_piece(move))]
+                          [square_index(to_square(move))];
+  }
+  return total;
+}
+
+std::array<std::size_t, 3> Search::correctionSlots(const Position& position) const {
+  const auto mix = [](std::uint64_t hash, Bitboard pieces) {
+    hash = (hash ^ pieces) * 0x9e3779b97f4a7c15ULL;
+    return hash ^ (hash >> 32);
+  };
+  std::array<std::uint64_t, 3> hash{};
+  for (int c = 0; c < 2; ++c) {
+    const Color color = static_cast<Color>(c);
+    hash[0] = mix(hash[0], position.pieces(color, PieceType::Pawn));
+    for (PieceType type : {PieceType::Knight, PieceType::Bishop, PieceType::Rook,
+                           PieceType::Queen, PieceType::King}) {
+      hash[1 + c] = mix(hash[1 + c], position.pieces(color, type));
+    }
+  }
+  return {hash[0] % kCorrectionSize, hash[1] % kCorrectionSize, hash[2] % kCorrectionSize};
+}
+
+int Search::evaluateCorrected(const Position& position) const {
+  const int raw = eval_for_side(position);
+  const auto slots = correctionSlots(position);
+  const int stm = static_cast<int>(position.side_to_move());
+  int total = 0;
+  for (std::size_t i = 0; i < slots.size(); ++i) total += correction_[i][stm][slots[i]];
+  return std::clamp(raw + total * params_.correction_weight / kCorrectionMax,
+                    -kMateThreshold + 1, kMateThreshold - 1);
+}
+
+void Search::updateCorrection(const Position& position, int difference, int depth) {
+  const auto slots = correctionSlots(position);
+  const int stm = static_cast<int>(position.side_to_move());
+  const int bonus =
+      std::clamp(difference * depth / 8, -kCorrectionMax / 4, kCorrectionMax / 4);
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    nudge(correction_[i][stm][slots[i]], bonus, kCorrectionMax);
+  }
 }
 
 void Search::updateCaptureHistory(Move move, int depth) {
@@ -149,7 +244,8 @@ void Search::updateCutoffTables(Color color, Move move, Move prev_move, int dept
     killers_[ply][1] = killers_[ply][0];
     killers_[ply][0] = move;
   }
-  updateHistory(color, move, depth * depth);
+  updateQuietHistories(color, move,
+                       std::min(params_.history_bonus * depth, params_.history_bonus_max), ply);
   if (prev_move != kNullMove) {
     countermove_[static_cast<int>(moved_piece(prev_move))][square_index(to_square(prev_move))] =
         move;
@@ -159,7 +255,7 @@ void Search::updateCutoffTables(Color color, Move move, Move prev_move, int dept
 void Search::makeMove(Position& position, Move move, Undo& undo) {
   key_history_.push_back(position.key());
   doMove(position, move, undo);
-  tt_.prefetch(position.key());
+  tt_->prefetch(position.key());
 }
 
 void Search::unmakeMove(Position& position, Move move, const Undo& undo) {
@@ -175,11 +271,11 @@ int Search::elapsedMs() const {
 
 // Called once at every node, including quiescence nodes.
 bool Search::shouldAbort() {
-  ++nodes_searched_;
+  const std::uint64_t nodes = countNode();
   if (aborted_) return true;
   if (stop_requested_.load(std::memory_order_relaxed) ||
-      (max_nodes_ > 0 && nodes_searched_ >= max_nodes_) ||
-      (hard_time_ms_ > 0 && (nodes_searched_ & 1023) == 0 && !pondering_ &&
+      (max_nodes_ > 0 && nodes >= max_nodes_) ||
+      (hard_time_ms_ > 0 && (nodes & 1023) == 0 && !pondering_ &&
        elapsedMs() >= hard_time_ms_)) {
     aborted_ = true;
   }
@@ -294,13 +390,13 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
 
   const bool in_check = position.inCheck(position.side_to_move());
   if (ply >= kMaxPly - 1) {
-    return in_check ? kScoreDraw : eval_for_side(position);
+    return in_check ? kScoreDraw : evaluateCorrected(position);
   }
 
   constexpr int kQsearchDepth = -1;
   const ZobristKey key = position.key();
   TTEntry tt_entry;
-  if (!in_check && tt_.probe(key, tt_entry)) {
+  if (!in_check && tt_->probe(key, tt_entry)) {
     const int tt_score = score_from_tt(tt_entry.score, ply);
     if (tt_entry.bound == BoundType::Exact ||
         (tt_entry.bound == BoundType::Lower && tt_score >= beta) ||
@@ -327,7 +423,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
       moves[count++] = {move, is_capture(move) ? mvv_lva(move) + 1000000 : 0};
     }
   } else {
-    const int stand_pat = eval_for_side(position);
+    const int stand_pat = evaluateCorrected(position);
     if (stand_pat >= beta || qdepth >= params_.quiescence_max_depth) {
       return stand_pat;
     }
@@ -387,7 +483,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     const BoundType bound = best_score >= beta            ? BoundType::Lower
                             : best_score > original_alpha ? BoundType::Exact
                                                           : BoundType::Upper;
-    tt_.store(key, best_move, score_to_tt(best_score, ply), kQsearchDepth, bound);
+    tt_->store(key, best_move, score_to_tt(best_score, ply), kQsearchDepth, bound);
   }
   return best_score;
 }
@@ -398,7 +494,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   const Color us = position.side_to_move();
 
   if (!root && isRepetition(position, ply)) {
-    ++nodes_searched_;
+    countNode();
     return kScoreDraw;
   }
   if (depth <= 0 || ply >= kMaxDepth) {
@@ -416,15 +512,16 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   const bool in_check = position.inCheck(us);
   const int new_depth = depth - 1 + (in_check ? params_.check_extension : 0);
   const bool pv_node = beta - alpha > 1;
+  const Move excluded = stack_[ply].excluded;
 
   const ZobristKey key = position.key();
   TTEntry tt_entry;
-  const bool tt_hit = tt_.probe(key, tt_entry);
+  const bool tt_hit = tt_->probe(key, tt_entry);
   const int tt_score = tt_hit ? score_from_tt(tt_entry.score, ply) : 0;
   Move hash_move = tt_hit ? tt_entry.bestMove : kNullMove;
 
   // Near the fifty-move limit a stored score may no longer be reachable.
-  if (tt_hit && !root && !pv_node && tt_entry.depth >= depth &&
+  if (tt_hit && !root && !pv_node && excluded == kNullMove && tt_entry.depth >= depth &&
       position.halfmove_clock() + depth < 100) {
     if (tt_entry.bound == BoundType::Exact ||
         (tt_entry.bound == BoundType::Lower && tt_score >= beta) ||
@@ -434,38 +531,54 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   }
 
   // Internal iterative deepening: find a first move to try.
-  if (hash_move == kNullMove && depth >= 6) {
+  if (hash_move == kNullMove && excluded == kNullMove && depth >= 6) {
     negamax(position, depth - 2, alpha, beta, ply, prev_move, allow_null);
     if (aborted_) {
       return 0;
     }
     TTEntry iid_entry;
-    if (tt_.probe(key, iid_entry)) {
+    if (tt_->probe(key, iid_entry)) {
       hash_move = iid_entry.bestMove;
     }
   }
 
   MoveList legal_moves;
-  if (root) {
-    for (const Move move : root_moves_) legal_moves.push(move);
-  } else {
-    generateLegalMoves(position, legal_moves);
-  }
-  if (legal_moves.empty()) {
-    return in_check ? -kScoreMate + ply : kScoreDraw;
-  }
-  if (!root && position.halfmove_clock() >= 100) {
-    return kScoreDraw;  // After the mate test: mate on the hundredth ply counts.
+  const auto generate = [&] {
+    if (root) {
+      for (const Move move : root_moves_) legal_moves.push(move);
+    } else {
+      generateLegalMoves(position, legal_moves);
+    }
+  };
+  // Mate on the hundredth ply still counts, so this has to look at the moves.
+  const bool fifty_moves = !root && position.halfmove_clock() >= 100;
+  if (in_check || fifty_moves) {
+    generate();
+    if (legal_moves.empty()) {
+      return in_check ? -kScoreMate + ply : kScoreDraw;
+    }
+    if (fifty_moves) {
+      return kScoreDraw;
+    }
   }
 
-  const int static_eval = in_check ? 0 : eval_for_side(position);
-  eval_stack_[ply] = static_eval;
-  const bool improving = !in_check && ply >= 2 && static_eval > eval_stack_[ply - 2];
+  const int static_eval = in_check                ? 0
+                          : excluded != kNullMove ? stack_[ply].static_eval
+                                                  : evaluateCorrected(position);
+  stack_[ply].static_eval = static_eval;
+  const bool improving = !in_check && ply >= 2 && static_eval > stack_[ply - 2].static_eval;
+  // Shortcuts that give up on a position without looking at all its moves.
+  const bool may_shortcut = !full_width_ && !in_check && !pv_node && excluded == kNullMove;
+
+  // Reverse futility: so far above beta that a shallow search will not change it.
+  if (may_shortcut && depth <= params_.rfp_max_depth && !isMateScore(beta) &&
+      static_eval - params_.rfp_margin * (depth - (improving ? 1 : 0)) >= beta) {
+    return static_eval;
+  }
 
   // Razoring: far below alpha near the leaves, see whether captures can help.
-  if (!full_width_ && !in_check && !pv_node && depth <= 3) {
-    static constexpr int kRazorMargin[] = {0, 300, 600, 900};
-    if (static_eval + kRazorMargin[depth] < alpha) {
+  if (may_shortcut && depth <= 3) {
+    if (static_eval + params_.razor_margin * depth < alpha) {
       const int score = quiescence(position, alpha, beta, 0, ply);
       if (aborted_) {
         return 0;
@@ -478,7 +591,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
 
   // Null move pruning: if passing still beats beta, a real move should too. That
   // reasoning fails in zugzwang, which is mostly a problem with only pawns left.
-  if (!full_width_ && allow_null && !in_check && !pv_node && depth >= 3 && static_eval >= beta &&
+  if (may_shortcut && allow_null && depth >= 3 && static_eval >= beta &&
       !isMateScore(beta) && position.hasNonPawnMaterial(us)) {
     const int reduction =
         params_.null_reduction_base +
@@ -487,6 +600,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
 
     Undo undo;
     key_history_.push_back(key);
+    stack_[ply].move = kNullMove;
     doNullMove(position, undo);
     const int score =
         -negamax(position, null_depth, -beta, -beta + 1, ply + 1, kNullMove, false);
@@ -500,13 +614,19 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     }
   }
 
+  if (legal_moves.empty()) {
+    generate();
+    if (legal_moves.empty()) {
+      return kScoreDraw;
+    }
+  }
+
   const bool hash_move_legal = hash_move != kNullMove && contains(legal_moves, hash_move);
 
   // ProbCut: if a good capture beats beta by a margin at reduced depth, trust it.
-  if (!full_width_ && !in_check && !pv_node && depth >= 8 && !isMateScore(beta)) {
+  if (may_shortcut && depth >= 8 && !isMateScore(beta)) {
     constexpr int kProbcutReduction = 4;
-    const int probcut_beta = beta + params_.probcut_margin_base +
-                             params_.probcut_margin_scale * kProbcutReduction;
+    const int probcut_beta = beta + params_.probcut_margin;
     for (std::size_t i = 0; i < legal_moves.size(); ++i) {
       const Move move = legal_moves[i];
       if (!is_capture(move) ||
@@ -514,6 +634,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
         continue;
       }
       Undo undo;
+      stack_[ply].move = move;
       makeMove(position, move, undo);
       // Cheap test first, then the real one.
       int score = -quiescence(position, -probcut_beta, -probcut_beta + 1, 0, ply + 1);
@@ -526,7 +647,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
         return 0;
       }
       if (score >= probcut_beta) {
-        tt_.store(key, move, score_to_tt(score, ply), depth - kProbcutReduction,
+        tt_->store(key, move, score_to_tt(score, ply), depth - kProbcutReduction,
                   BoundType::Lower);
         return score;
       }
@@ -535,26 +656,21 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
 
   // Singular extension: search the hash move deeper if nothing else comes close.
   int singular_extension = 0;
-  if (hash_move_legal && !in_check && depth >= 6 && tt_hit && tt_entry.depth >= depth - 3 &&
-      tt_entry.bound != BoundType::Upper && !isMateScore(tt_score)) {
-    const int singular_beta = tt_score - params_.singular_margin;
-    const int singular_depth = (depth - 1) / 2;
-    singular_extension = 1;
-    for (std::size_t i = 0; i < legal_moves.size(); ++i) {
-      const Move move = legal_moves[i];
-      if (move == hash_move) continue;
-      Undo undo;
-      makeMove(position, move, undo);
-      const int score = -negamax(position, singular_depth, -singular_beta - 1, -singular_beta,
-                                 ply + 1, move, true);
-      unmakeMove(position, move, undo);
-      if (aborted_) {
-        return 0;
-      }
-      if (score > singular_beta) {
-        singular_extension = 0;
-        break;
-      }
+  if (hash_move_legal && !in_check && excluded == kNullMove && depth >= 6 && tt_hit &&
+      tt_entry.depth >= depth - 3 && tt_entry.bound != BoundType::Upper &&
+      !isMateScore(tt_score) && !root && ply < 2 * root_depth_) {
+    const int singular_beta = tt_score - params_.singular_margin * depth / 16;
+    stack_[ply].excluded = hash_move;
+    const int score = negamax(position, (depth - 1) / 2, singular_beta - 1, singular_beta, ply,
+                              prev_move, false);
+    stack_[ply].excluded = kNullMove;
+    if (aborted_) {
+      return 0;
+    }
+    if (score < singular_beta) {
+      singular_extension = 1;
+    } else if (!pv_node && !full_width_ && singular_beta >= beta) {
+      return singular_beta;  // Even without the best move there is a cutoff.
     }
   }
 
@@ -585,8 +701,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     } else if (move == killers[1]) {
       score = kSecondKillerScore;
     } else {
-      score = history_[static_cast<int>(us)][square_index(from_square(move)) * 64 +
-                                             square_index(to_square(move))];
+      score = quietHistory(us, move, ply);
       if (move == counter) score += kCounterMoveScore;
     }
     moves[i] = {move, score};
@@ -596,10 +711,12 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   int best_score = -kScoreInfinity;
   Move best_move = kNullMove;
   int move_number = 0;  // Not counting the hash move.
+  MoveList quiets_tried;
 
   for (int i = 0; i < count; ++i) {
     pick_best(moves, count, i);
     const Move move = moves[i].move;
+    if (move == excluded) continue;
     const bool is_hash_move = move == hash_move;
     if (!is_hash_move) ++move_number;
 
@@ -625,10 +742,8 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       if (pv_node) --reduction;
       if (!improving) ++reduction;
       if (move == counter) --reduction;
-      const int history = history_[static_cast<int>(us)][square_index(from_square(move)) * 64 +
-                                                         square_index(to_square(move))];
-      if (history > 2000) --reduction;
-      else if (history < -500) ++reduction;
+      const int history = quietHistory(us, move, ply);
+      reduction -= history / params_.lmr_history_divisor;
       reduction = std::clamp(reduction, 0, std::max(0, new_depth - 1));
     }
     if ((prune || reduction > 0) && givesCheck(position, move)) {
@@ -641,9 +756,10 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
 
     const int move_depth = new_depth + (is_hash_move ? singular_extension : 0);
     Undo undo;
+    stack_[ply].move = move;
     makeMove(position, move, undo);
     int score;
-    if (i == 0) {
+    if (best_score == -kScoreInfinity) {
       score = -negamax(position, move_depth, -beta, -alpha, ply + 1, move, true);
     } else {
       score = -negamax(position, move_depth - reduction, -alpha - 1, -alpha, ply + 1, move, true);
@@ -661,9 +777,6 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       return 0;
     }
 
-    if (reducible && score <= alpha) {
-      updateHistory(us, move, -depth * depth);
-    }
     if (score > best_score) {
       best_score = score;
       best_move = move;
@@ -673,15 +786,34 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       alpha = score;
       if (score >= beta) {
         updateCutoffTables(us, move, prev_move, depth, ply);
+        if (!is_tactical(move)) {
+          const int malus = std::min(params_.history_bonus * depth, params_.history_bonus_max);
+          for (std::size_t n = 0; n < quiets_tried.size(); ++n) {
+            updateQuietHistories(us, quiets_tried[n], -malus, ply);
+          }
+        }
         break;
       }
     }
+    if (!is_tactical(move)) quiets_tried.push(move);
+  }
+
+  if (best_score == -kScoreInfinity) {
+    return alpha;  // The excluded move was the only one.
   }
 
   const BoundType bound = best_score >= beta            ? BoundType::Lower
                           : best_score > original_alpha ? BoundType::Exact
                                                         : BoundType::Upper;
-  tt_.store(key, best_move, score_to_tt(best_score, ply), depth, bound);
+  if (excluded != kNullMove) {
+    return best_score;  // Not the whole position, so not for the tables below.
+  }
+  if (!in_check && !isMateScore(best_score) && !is_tactical(best_move) &&
+      !(bound == BoundType::Lower && best_score <= static_eval) &&
+      !(bound == BoundType::Upper && best_score >= static_eval)) {
+    updateCorrection(position, best_score - static_eval, depth);
+  }
+  tt_->store(key, best_move, score_to_tt(best_score, ply), depth, bound);
   return best_score;
 }
 
@@ -695,18 +827,44 @@ Move Search::start(Position& position, int maxDepth, std::uint64_t maxNodes, int
 }
 
 Move Search::start(Position& position, const SearchLimits& limits) {
+  clock_start_ = Clock::now().time_since_epoch().count();
+  tt_->newSearch();
+  if (limits.mate_in > 0) {
+    tt_->clear();  // Results of earlier, selective searches could hide the mate.
+  }
+
+  // The helpers run the same search and share what they find through the hash
+  // table. Only this thread watches the limits and decides on the move.
+  SearchLimits helper_limits;
+  helper_limits.mate_in = limits.mate_in;
+  helper_limits.search_moves = limits.search_moves;
+  helper_limits.game_history = limits.game_history;
+  std::vector<std::thread> threads;
+  for (std::size_t i = 0; i < helpers_.size(); ++i) {
+    Search* helper = helpers_[i].get();
+    helper->prepare(false);
+    helper->nodes_searched_ = 0;
+    // Starting every other helper a ply deeper keeps them from moving in step.
+    threads.emplace_back([helper, position, helper_limits, i]() mutable {
+      helper->iterate(position, helper_limits, 1 + static_cast<int>(i + 1) % 2);
+    });
+  }
+  const Move best_move = iterate(position, limits, 1);
+  for (auto& helper : helpers_) helper->stop();
+  for (std::thread& thread : threads) thread.join();
+  return best_move;
+}
+
+Move Search::iterate(Position& position, const SearchLimits& limits, int first_depth) {
   const Clock::time_point start_time = Clock::now();
-  clock_start_ = start_time.time_since_epoch().count();
   startNewSearch();
   last_score_key_ = position.key();
   last_score_valid_ = false;
   last_root_move_ = kNullMove;
-  max_nodes_ = limits.max_nodes;
+  // This thread's share of the limit.
+  max_nodes_ = limits.max_nodes == 0 ? 0 : std::max<std::uint64_t>(1, limits.max_nodes / (helpers_.size() + 1));
   hard_time_ms_ = limits.hard_time_ms;
   full_width_ = limits.mate_in > 0;
-  if (full_width_) {
-    tt_.clear();  // Results of earlier, selective searches could hide the mate.
-  }
 
   MoveList legal_moves;
   generateLegalMoves(position, legal_moves);
@@ -740,7 +898,8 @@ Move Search::start(Position& position, const SearchLimits& limits) {
   int prev_score = 0;
   int best_move_changes = 0;
 
-  for (int depth = 1; depth <= std::min(limits.max_depth, kMaxDepth); ++depth) {
+  for (int depth = first_depth; depth <= std::min(limits.max_depth, kMaxDepth); ++depth) {
+    root_depth_ = depth;
     const auto search_root = [&](int alpha, int beta) {
       return negamax(position, depth, alpha, beta, 0, kNullMove, false);
     };
@@ -771,7 +930,7 @@ Move Search::start(Position& position, const SearchLimits& limits) {
       break;
     }
 
-    if (depth > 1 && root_best_move_ != best_move) {
+    if (depth > first_depth && root_best_move_ != best_move) {
       ++best_move_changes;
     }
     best_move = root_best_move_;
@@ -784,11 +943,11 @@ Move Search::start(Position& position, const SearchLimits& limits) {
       SearchInfo info;
       info.depth = depth;
       info.score = score;
-      info.nodes = nodes_searched_;
+      info.nodes = nodesSearched();
       info.elapsed_ms = static_cast<int>(
           std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_time)
               .count());
-      info.hashfull = tt_.hashfull();
+      info.hashfull = tt_->hashfull();
       info.best_move = best_move;
       info.pv = getPV(position);
       limits.on_depth(info);
@@ -817,7 +976,7 @@ int Search::getScore(const Position& position) const {
     return last_score_valid_ ? last_completed_score_ : 0;
   }
   TTEntry tt_entry;
-  return tt_.probe(position.key(), tt_entry) ? score_from_tt(tt_entry.score, 0) : 0;
+  return tt_->probe(position.key(), tt_entry) ? score_from_tt(tt_entry.score, 0) : 0;
 }
 
 std::vector<Move> Search::getPV(const Position& position) const {
@@ -831,7 +990,7 @@ std::vector<Move> Search::getPV(const Position& position) const {
     TTEntry tt_entry;
     if (pv.empty() && last_score_valid_ && position.key() == last_score_key_) {
       move = last_root_move_;
-    } else if (tt_.probe(current.key(), tt_entry)) {
+    } else if (tt_->probe(current.key(), tt_entry)) {
       move = tt_entry.bestMove;
     }
 

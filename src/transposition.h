@@ -4,6 +4,7 @@
 #include "types.h"
 #include "zobrist.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,6 +26,7 @@ struct TTEntry {
   BoundType bound = BoundType::None;
 };
 
+// probe() and store() may be called from several threads at once, nothing else.
 class TranspositionTable {
  public:
   TranspositionTable();
@@ -54,16 +56,24 @@ class TranspositionTable {
   // The low key bits pick the bucket, so the stored high half is independent of
   // them. The rare false match is harmless for the move: the search only plays a
   // hash move it finds in the legal move list.
+  //
+  // Several threads read and write slots without locks. The key is stored combined
+  // with the data, so a slot that is half one entry and half another matches neither.
   struct Slot {
-    std::uint32_t key_high = 0;
-    Move best_move = kNullMove;
-    std::int16_t score = 0;
-    std::int8_t depth = 0;
-    std::uint8_t bound_and_generation = 0;
-
-    BoundType bound() const { return static_cast<BoundType>(bound_and_generation & 3); }
-    std::uint8_t generation() const { return bound_and_generation >> 2; }
+    std::atomic<std::uint32_t> check{0};
+    std::atomic<std::uint32_t> move{kNullMove};
+    std::atomic<std::uint32_t> data{0};  // score, depth, bound and generation
   };
+  struct Contents {
+    std::uint32_t key_high;
+    Move best_move;
+    std::int16_t score;
+    std::int8_t depth;
+    BoundType bound;
+    std::uint8_t generation;
+  };
+  static Contents read(const Slot& slot);
+  static void write(Slot& slot, const Contents& contents);
 
   // One cache line.
   struct alignas(64) Bucket {
@@ -71,6 +81,7 @@ class TranspositionTable {
   };
   static_assert(sizeof(Slot) == 12);
   static_assert(sizeof(Bucket) == 64);
+  static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
 
   std::unique_ptr<Bucket[]> buckets_;
   std::size_t num_buckets_ = 0;
