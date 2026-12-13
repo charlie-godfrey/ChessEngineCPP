@@ -21,8 +21,9 @@ struct Model {
       static_cast<std::size_t>(nnue::kFeatureDim) * nnue::kAccDim;
   static constexpr std::size_t kBiasAt = kFeatureWeights;
   static constexpr std::size_t kOutputAt = kBiasAt + nnue::kAccDim;
-  static constexpr std::size_t kOutputBiasAt = kOutputAt + 2 * nnue::kAccDim;
-  static constexpr std::size_t kSize = kOutputBiasAt + 1;
+  static constexpr std::size_t kOutputBiasAt =
+      kOutputAt + static_cast<std::size_t>(nnue::kOutputBuckets) * 2 * nnue::kAccDim;
+  static constexpr std::size_t kSize = kOutputBiasAt + nnue::kOutputBuckets;
 
   std::vector<float> values = std::vector<float>(kSize, 0.0f);
 
@@ -34,10 +35,13 @@ struct Model {
   }
   float* bias() { return values.data() + kBiasAt; }
   const float* bias() const { return values.data() + kBiasAt; }
-  float* output(int view) { return values.data() + kOutputAt + view * nnue::kAccDim; }
-  const float* output(int view) const { return values.data() + kOutputAt + view * nnue::kAccDim; }
-  float& outputBias() { return values[kOutputBiasAt]; }
-  float outputBias() const { return values[kOutputBiasAt]; }
+  static constexpr std::size_t outputAt(int bucket, int side) {
+    return kOutputAt + (static_cast<std::size_t>(bucket) * 2 + side) * nnue::kAccDim;
+  }
+  float* output(int bucket, int side) { return values.data() + outputAt(bucket, side); }
+  const float* output(int bucket, int side) const { return values.data() + outputAt(bucket, side); }
+  float& outputBias(int bucket) { return values[kOutputBiasAt + bucket]; }
+  float outputBias(int bucket) const { return values[kOutputBiasAt + bucket]; }
 
   void randomise(std::uint32_t seed) {
     std::mt19937 rng(seed);
@@ -66,7 +70,7 @@ using Hidden = std::array<std::array<float, nnue::kAccDim>, 2>;
 // Returns the raw output (1.0 is kScoreScale centipawns) for the side to move and
 // leaves the accumulators, before activation, in `acc`.
 inline float forward(const Model& model, const Features& features, Hidden& acc) {
-  float out = model.outputBias();
+  float out = model.outputBias(features.bucket);
   for (int view = 0; view < 2; ++view) {
     float* values = acc[view].data();
     std::copy_n(model.bias(), nnue::kAccDim, values);
@@ -74,7 +78,7 @@ inline float forward(const Model& model, const Features& features, Hidden& acc) 
       const float* weights = model.feature(features.index[view][n]);
       for (int i = 0; i < nnue::kAccDim; ++i) values[i] += weights[i];
     }
-    const float* weights = model.output(view);
+    const float* weights = model.output(features.bucket, view);
     float sum = 0.0f;
     for (int i = 0; i < nnue::kAccDim; ++i) {
       const float h = std::min(1.0f, std::max(0.0f, values[i]));
@@ -89,11 +93,11 @@ inline float forward(const Model& model, const Features& features, Hidden& acc) 
 // from forward() on the same features.
 inline void backward(const Model& model, const Features& features, const Hidden& acc,
                      float output_gradient, Model& gradient) {
-  gradient.outputBias() += output_gradient;
+  gradient.outputBias(features.bucket) += output_gradient;
   for (int view = 0; view < 2; ++view) {
     const float* values = acc[view].data();
-    const float* weights = model.output(view);
-    float* weight_gradient = gradient.output(view);
+    const float* weights = model.output(features.bucket, view);
+    float* weight_gradient = gradient.output(features.bucket, view);
     std::array<float, nnue::kAccDim> d;
     for (int i = 0; i < nnue::kAccDim; ++i) {
       const float h = std::min(1.0f, std::max(0.0f, values[i]));
@@ -117,15 +121,18 @@ inline bool saveNetwork(const Model& model, const std::string& path) {
     const int scale = i < Model::kOutputAt ? nnue::kQA : nnue::kQB;
     weights[i] = static_cast<std::int16_t>(std::lround(model.values[i] * scale));
   }
-  const std::int32_t output_bias =
-      static_cast<std::int32_t>(std::lround(model.outputBias() * nnue::kQA * nnue::kQB));
+  std::array<std::int32_t, nnue::kOutputBuckets> output_bias;
+  for (int b = 0; b < nnue::kOutputBuckets; ++b) {
+    output_bias[b] =
+        static_cast<std::int32_t>(std::lround(model.outputBias(b) * nnue::kQA * nnue::kQB));
+  }
   const nnue::NnueHeader header;
 
   std::ofstream out(path, std::ios::binary);
   out.write(reinterpret_cast<const char*>(&header), sizeof(header));
   out.write(reinterpret_cast<const char*>(weights.data()),
             static_cast<std::streamsize>(weights.size() * sizeof(weights[0])));
-  out.write(reinterpret_cast<const char*>(&output_bias), sizeof(output_bias));
+  out.write(reinterpret_cast<const char*>(output_bias.data()), sizeof(output_bias));
   out.close();
   return static_cast<bool>(out);
 }

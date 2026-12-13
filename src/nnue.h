@@ -35,7 +35,8 @@ struct Delta {
 struct Accumulator {
   alignas(64) std::array<std::array<std::int16_t, kAccDim>, 2> values;  // [perspective]
   Delta delta;  // Change from the previous entry; unused in the first one.
-  bool computed = false;
+  std::array<std::uint8_t, 2> view{};      // kingView() for each side
+  std::array<bool, 2> computed{false, false};
 };
 
 // One accumulator per move made, so undoing a move is just a pop. Entries are only
@@ -62,7 +63,8 @@ extern bool g_active;  // enabled by the user and a network is loaded
 inline bool enabled() { return detail::g_active; }
 
 void reset(NnueState& state);
-void push(NnueState& state, const Delta& delta);
+// `position` is the one after the move.
+void push(NnueState& state, const Delta& delta, const Position& position);
 void pop(NnueState& state);
 
 // Score from White's point of view. Requires enabled().

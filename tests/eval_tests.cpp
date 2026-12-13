@@ -45,7 +45,7 @@ nnue_tools::Model random_model(std::uint32_t seed) {
   // Larger weights than a fresh network has, so that scores vary and some of the
   // hidden values reach both ends of their range.
   for (float& value : model.values) value *= 6.0f;
-  model.outputBias() = 0.1f;
+  for (int b = 0; b < nnue::kOutputBuckets; ++b) model.outputBias(b) = 0.1f * (b - 3);
   model.clip();
   // Round to what the file can hold, so that the engine has no excuse to differ.
   for (std::size_t i = 0; i < nnue_tools::Model::kSize; ++i) {
@@ -97,6 +97,10 @@ const char* const kFens[] = {
   "r3k2r/1P6/8/8/3Pp3/8/8/R3K2R b KQkq d3 0 1",
   "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
   "8/8/4k3/8/8/3QK3/8/8 b - - 0 1",
+  // Kings that change zone or side of the board, and castling across the middle.
+  "8/8/8/3k4/8/8/3K4/8 w - - 0 1",
+  "r3k2r/pppq1ppp/8/8/8/8/PPPQ1PPP/R3K2R w KQkq - 0 1",
+  "8/2k5/8/8/8/8/5K2/8 b - - 0 1",
 };
 
 void test_nnue_incremental_updates() {
@@ -187,13 +191,13 @@ void test_gradients() {
   nnue_tools::backward(model, features, acc, 1.0f, gradient);
 
   using nnue_tools::Model;
-  std::vector<std::size_t> checked = {Model::kOutputBiasAt};
+  std::vector<std::size_t> checked = {Model::kOutputBiasAt + features.bucket};
   for (std::size_t i = 0; i < nnue::kAccDim; i += 5) {
     checked.push_back(static_cast<std::size_t>(features.index[0][3]) * nnue::kAccDim + i);
     checked.push_back(static_cast<std::size_t>(features.index[1][7]) * nnue::kAccDim + i);
     checked.push_back(Model::kBiasAt + i);
-    checked.push_back(Model::kOutputAt + i);
-    checked.push_back(Model::kOutputAt + nnue::kAccDim + i);
+    checked.push_back(Model::outputAt(features.bucket, 0) + i);
+    checked.push_back(Model::outputAt(features.bucket, 1) + i);
   }
   const float centre = nnue_tools::forward(model, features, acc);
   int mismatches = 0;

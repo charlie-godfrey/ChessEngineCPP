@@ -125,7 +125,7 @@ void doMove(Position& position, Move move, Undo& undo) {
 
   undo.nnue_pushed = nnue::enabled();
   if (undo.nnue_pushed) {
-    nnue::push(position.nnue_state_, delta);
+    nnue::push(position.nnue_state_, delta, position);
   }
 
   assert(position.verify() && "Inconsistent position after doMove");

@@ -50,17 +50,25 @@ void forEachPiece(const Record& record, Visit visit) {
 struct Features {
   std::array<std::array<std::uint16_t, 32>, 2> index;  // [own view, opponent's view]
   int count = 0;
+  int bucket = 0;  // Output bucket.
 };
 
+// Side 0 is the side to move, which a record always shows as White.
 inline Features featuresOf(const Record& record) {
+  int kings[2] = {0, 0};
+  forEachPiece(record, [&](int code, int square) {
+    if (code % 6 == 5) kings[code / 6] = square;
+  });
+  const int views[2] = {nnue::kingView(0, kings[0]), nnue::kingView(1, kings[1])};
   Features features;
   forEachPiece(record, [&](int code, int square) {
-    for (int view = 0; view < 2; ++view) {
-      features.index[view][features.count] =
-          static_cast<std::uint16_t>(nnue::featureIndex(view, code / 6, code % 6, square));
+    for (int side = 0; side < 2; ++side) {
+      features.index[side][features.count] = static_cast<std::uint16_t>(
+          nnue::featureIndex(side, views[side], code / 6, code % 6, square));
     }
     ++features.count;
   });
+  features.bucket = nnue::outputBucket(features.count);
   return features;
 }
 
