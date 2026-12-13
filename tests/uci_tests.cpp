@@ -169,6 +169,16 @@ void test_low_clock() {
 #endif
     session.stopAndRead();
   }
+  // A fixed time per move must leave the same reserve.
+  for (int movetime : {30, 60}) {
+    [[maybe_unused]] const auto start = Clock::now();
+    session.send("go movetime " + std::to_string(movetime));
+    while (!session.buffer.has("bestmove")) sleepMs(1);
+#if defined(NDEBUG) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+    CHECK(msSince(start) < movetime);
+#endif
+    session.stopAndRead();
+  }
   std::cout << "[OK] Moves in time with a low clock\n";
 }
 

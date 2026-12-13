@@ -260,7 +260,8 @@ void Uci::handleGo(std::istringstream& iss) {
   const int us = static_cast<int>(position_.side_to_move());
   if (!infinite) {
     if (movetime > 0) {
-      limits.hard_time_ms = movetime;  // No soft limit: use all of it.
+      // No soft limit: use all of it, less the time for messages to the GUI.
+      limits.hard_time_ms = std::max(1, movetime - move_overhead_ms_);
     } else if (has_clock[us]) {
       // Leave time for messages to and from the GUI on every move.
       const int remaining = std::max(1, time_left[us] - move_overhead_ms_);

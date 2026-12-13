@@ -74,7 +74,7 @@ Run (PowerShell):
 | --- | --- | --- |
 | `Hash` | 64 | Hash table size in MB |
 | `Threads` | 1 | Search threads; more than one makes results vary from run to run |
-| `Move Overhead` | 10 | Milliseconds kept back each move for the GUI; raise it if the engine loses on time |
+| `Move Overhead` | 10 | Milliseconds kept back each move, with a clock or a fixed time per move, for the GUI; raise it if the engine loses on time |
 | `Ponder` | false | Tells the GUI the engine can think on the opponent's time |
 | `UseNNUE` | true | Use the neural network rather than the hand-crafted evaluation |
 | `NNUEFile` | `<empty>` | Use this network instead of the built-in one |
