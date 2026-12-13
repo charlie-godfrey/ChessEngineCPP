@@ -110,6 +110,8 @@ const std::vector<SearchParamInfo>& searchParamList() {
     {"history_bonus", &P::history_bonus, 20, 400, 20},
     {"history_bonus_max", &P::history_bonus_max, 200, 4000, 200},
     {"correction_weight", &P::correction_weight, 0, 120, 6},
+    {"see_quiet_margin", &P::see_quiet_margin, 0, 100, 5},
+    {"see_capture_margin", &P::see_capture_margin, 0, 400, 15},
     {"delta_margin", &P::delta_margin, 20, 500, 25},
     {"quiescence_max_depth", &P::quiescence_max_depth, 4, 32, 0},
     {"q_check_extension", &P::q_check_extension, 0, 1, 0},

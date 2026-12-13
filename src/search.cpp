@@ -205,7 +205,10 @@ std::array<std::size_t, 3> Search::correctionSlots(const Position& position) con
 }
 
 int Search::evaluateCorrected(const Position& position) const {
-  const int raw = eval_for_side(position);
+  return corrected(position, eval_for_side(position));
+}
+
+int Search::corrected(const Position& position, int raw) const {
   const auto slots = correctionSlots(position);
   const int stm = static_cast<int>(position.side_to_move());
   int total = 0;
@@ -323,9 +326,9 @@ Bitboard Search::allAttackers(const Position& position, int sq, Bitboard occ) co
   return att & occ;
 }
 
-int Search::see(const Position& position, Square from, Square to) const {
+int Search::see(const Position& position, Square from, Square to, bool quiet_too) const {
   const Piece target = position.piece_on(to);
-  if (target == Piece::None) return 0;
+  if (target == Piece::None && !quiet_too) return 0;
   const Piece attacker = position.piece_on(from);
   if (attacker == Piece::None) return 0;
 
@@ -336,7 +339,7 @@ int Search::see(const Position& position, Square from, Square to) const {
   Bitboard from_bb = square_bb(from);
   Color stm = color_of(attacker);
 
-  gain[d] = piece_value(piece_type_of(target));
+  gain[d] = target == Piece::None ? 0 : piece_value(piece_type_of(target));
   PieceType current_pt = piece_type_of(attacker);
 
   do {
@@ -396,7 +399,8 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
   constexpr int kQsearchDepth = -1;
   const ZobristKey key = position.key();
   TTEntry tt_entry;
-  if (!in_check && tt_->probe(key, tt_entry)) {
+  const bool tt_hit = !in_check && tt_->probe(key, tt_entry);
+  if (tt_hit) {
     const int tt_score = score_from_tt(tt_entry.score, ply);
     if (tt_entry.bound == BoundType::Exact ||
         (tt_entry.bound == BoundType::Lower && tt_score >= beta) ||
@@ -404,6 +408,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
       return tt_score;
     }
   }
+  int raw_eval = kNoEval;
 
   const int original_alpha = alpha;
   int best_score = -kScoreInfinity;
@@ -423,7 +428,8 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
       moves[count++] = {move, is_capture(move) ? mvv_lva(move) + 1000000 : 0};
     }
   } else {
-    const int stand_pat = evaluateCorrected(position);
+    raw_eval = tt_hit && tt_entry.eval != kNoEval ? tt_entry.eval : eval_for_side(position);
+    const int stand_pat = corrected(position, raw_eval);
     if (stand_pat >= beta || qdepth >= params_.quiescence_max_depth) {
       return stand_pat;
     }
@@ -483,7 +489,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     const BoundType bound = best_score >= beta            ? BoundType::Lower
                             : best_score > original_alpha ? BoundType::Exact
                                                           : BoundType::Upper;
-    tt_->store(key, best_move, score_to_tt(best_score, ply), kQsearchDepth, bound);
+    tt_->store(key, best_move, score_to_tt(best_score, ply), kQsearchDepth, bound, raw_eval);
   }
   return best_score;
 }
@@ -562,9 +568,14 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     }
   }
 
+  // The hash table keeps the raw evaluation; the correction is applied fresh.
+  int raw_eval = kNoEval;
+  if (!in_check && excluded == kNullMove) {
+    raw_eval = tt_hit && tt_entry.eval != kNoEval ? tt_entry.eval : eval_for_side(position);
+  }
   const int static_eval = in_check                ? 0
                           : excluded != kNullMove ? stack_[ply].static_eval
-                                                  : evaluateCorrected(position);
+                                                  : corrected(position, raw_eval);
   stack_[ply].static_eval = static_eval;
   const bool improving = !in_check && ply >= 2 && static_eval > stack_[ply - 2].static_eval;
   // Shortcuts that give up on a position without looking at all its moves.
@@ -648,7 +659,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       }
       if (score >= probcut_beta) {
         tt_->store(key, move, score_to_tt(score, ply), depth - kProbcutReduction,
-                  BoundType::Lower);
+                   BoundType::Lower, raw_eval);
         return score;
       }
     }
@@ -735,6 +746,13 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       prune = move_number > move_limit ||
               (new_depth <= 3 && static_eval + futility_margin < alpha);
     }
+    // SEE pruning: skip moves that lose material outright near the leaves.
+    if (!prune && !root && !full_width_ && !in_check && !is_hash_move &&
+        have_safe_move && depth <= 8 && promotion_piece(move) == PieceType::None) {
+      const int threshold = is_capture(move) ? -params_.see_capture_margin * depth
+                                             : -params_.see_quiet_margin * depth * depth;
+      prune = see(position, from_square(move), to_square(move), true) < threshold;
+    }
     int reduction = 0;
     if (reducible && depth >= params_.lmr_min_depth && move_number > params_.lmr_move_threshold) {
       reduction = lmr_table_[std::min(depth, kLmrMaxDepth - 1)]
@@ -813,7 +831,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       !(bound == BoundType::Upper && best_score >= static_eval)) {
     updateCorrection(position, best_score - static_eval, depth);
   }
-  tt_->store(key, best_move, score_to_tt(best_score, ply), depth, bound);
+  tt_->store(key, best_move, score_to_tt(best_score, ply), depth, bound, raw_eval);
   return best_score;
 }
 

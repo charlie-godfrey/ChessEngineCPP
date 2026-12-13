@@ -7,8 +7,8 @@ namespace aurora {
 
 namespace {
 
-constexpr std::uint32_t high_half(ZobristKey key) {
-  return static_cast<std::uint32_t>(key >> 32);
+constexpr std::uint16_t key_check(ZobristKey key) {
+  return static_cast<std::uint16_t>(key >> 48);
 }
 
 }  // namespace
@@ -37,7 +37,9 @@ TranspositionTable::Contents TranspositionTable::read(const Slot& slot) {
   const std::uint32_t check = slot.check.load(std::memory_order_relaxed);
   const std::uint32_t move = slot.move.load(std::memory_order_relaxed);
   const std::uint32_t data = slot.data.load(std::memory_order_relaxed);
-  return {check ^ move ^ data,
+  const std::uint32_t first = check ^ move ^ data;
+  return {static_cast<std::uint16_t>(first & 0xffff),
+          static_cast<std::int16_t>(first >> 16),
           move,
           static_cast<std::int16_t>(data & 0xffff),
           static_cast<std::int8_t>(data >> 16 & 0xff),
@@ -50,17 +52,19 @@ void TranspositionTable::write(Slot& slot, const Contents& contents) {
                              static_cast<std::uint32_t>(static_cast<std::uint8_t>(contents.depth)) << 16 |
                              static_cast<std::uint32_t>(contents.bound) << 24 |
                              static_cast<std::uint32_t>(contents.generation) << 26;
-  slot.check.store(contents.key_high ^ contents.best_move ^ data, std::memory_order_relaxed);
+  const std::uint32_t first =
+      contents.key_check | static_cast<std::uint32_t>(static_cast<std::uint16_t>(contents.eval)) << 16;
+  slot.check.store(first ^ contents.best_move ^ data, std::memory_order_relaxed);
   slot.move.store(contents.best_move, std::memory_order_relaxed);
   slot.data.store(data, std::memory_order_relaxed);
 }
 
 bool TranspositionTable::probe(ZobristKey key, TTEntry& entry) const {
-  const std::uint32_t key_high = high_half(key);
+  const std::uint16_t check = key_check(key);
   for (const Slot& slot : buckets_[key & index_mask_].slots) {
     const Contents found = read(slot);
-    if (found.key_high == key_high && found.bound != BoundType::None) {
-      entry = {found.best_move, found.score, found.depth, found.bound};
+    if (found.key_check == check && found.bound != BoundType::None) {
+      entry = {found.best_move, found.score, found.depth, found.bound, found.eval};
       return true;
     }
   }
@@ -68,8 +72,8 @@ bool TranspositionTable::probe(ZobristKey key, TTEntry& entry) const {
 }
 
 void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int depth,
-                               BoundType bound) {
-  const std::uint32_t key_high = high_half(key);
+                               BoundType bound, int eval) {
+  const std::uint16_t check = key_check(key);
   Slot* target = nullptr;
   int lowest_value = INT_MAX;
 
@@ -82,12 +86,16 @@ void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int dep
 
     // Same position: never let a shallower result (such as one from quiescence)
     // replace a deeper one, or a missing move replace a known one.
-    if (old.key_high == key_high) {
+    if (old.key_check == check) {
       if (bestMove == kNullMove) {
         bestMove = old.best_move;
       }
+      if (eval == kNoEval) {
+        eval = old.eval;
+      }
       if (depth < old.depth) {
         old.best_move = bestMove;
+        old.eval = static_cast<std::int16_t>(eval);
         write(slot, old);
         return;
       }
@@ -105,7 +113,7 @@ void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int dep
     }
   }
 
-  write(*target, {key_high, bestMove, static_cast<std::int16_t>(std::clamp(score, -32000, 32000)),
+  write(*target, {check, static_cast<std::int16_t>(std::clamp(eval, -32768, 32767)), bestMove, static_cast<std::int16_t>(std::clamp(score, -32000, 32000)),
                   static_cast<std::int8_t>(std::clamp(depth, -127, 127)), bound, generation_});
 }
 

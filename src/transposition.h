@@ -18,12 +18,16 @@ enum class BoundType : std::uint8_t {
   Exact = 3
 };
 
+// Marks an entry without a stored evaluation.
+constexpr int kNoEval = -32768;
+
 // What a probe returns.
 struct TTEntry {
   Move bestMove = kNullMove;
   std::int16_t score = 0;
   std::int8_t depth = 0;
   BoundType bound = BoundType::None;
+  std::int16_t eval = kNoEval;  // The static evaluation, before any correction.
 };
 
 // probe() and store() may be called from several threads at once, nothing else.
@@ -33,7 +37,8 @@ class TranspositionTable {
   ~TranspositionTable();
 
   bool probe(ZobristKey key, TTEntry& entry) const;
-  void store(ZobristKey key, Move bestMove, int score, int depth, BoundType bound);
+  void store(ZobristKey key, Move bestMove, int score, int depth, BoundType bound,
+             int eval = kNoEval);
   void prefetch(ZobristKey key) const {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_prefetch(&buckets_[key & index_mask_]);
@@ -53,19 +58,21 @@ class TranspositionTable {
   static constexpr int kBucketSize = 5;
   static constexpr std::uint8_t kGenerationMask = 63;
 
-  // The low key bits pick the bucket, so the stored high half is independent of
-  // them. The rare false match is harmless for the move: the search only plays a
-  // hash move it finds in the legal move list.
+  // The low key bits pick the bucket, and 16 of the high bits are stored, so a
+  // match checks at least 34 bits with the smallest table. The rare false match is
+  // harmless for the move: the search only plays a hash move it finds in the legal
+  // move list.
   //
   // Several threads read and write slots without locks. The key is stored combined
   // with the data, so a slot that is half one entry and half another matches neither.
   struct Slot {
-    std::atomic<std::uint32_t> check{0};
+    std::atomic<std::uint32_t> check{0};  // key check and evaluation, 16 bits each
     std::atomic<std::uint32_t> move{kNullMove};
     std::atomic<std::uint32_t> data{0};  // score, depth, bound and generation
   };
   struct Contents {
-    std::uint32_t key_high;
+    std::uint16_t key_check;
+    std::int16_t eval;
     Move best_move;
     std::int16_t score;
     std::int8_t depth;

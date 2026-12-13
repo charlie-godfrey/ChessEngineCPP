@@ -187,7 +187,9 @@ class Search {
 
   bool shouldAbort();
   bool isRepetition(const Position& position, int ply) const;
-  int see(const Position& position, Square from, Square to) const;
+  // Material won by the move and the exchanges that follow on its square.
+  // Quiet moves count only when quiet_too is set; otherwise they score 0.
+  int see(const Position& position, Square from, Square to, bool quiet_too = false) const;
   Bitboard allAttackers(const Position& position, int sq, Bitboard occ) const;
 
   static int scoreTactical(Move move, int see_score);
@@ -197,6 +199,7 @@ class Search {
   int quietHistory(Color color, Move move, int ply) const;
   std::array<std::size_t, 3> correctionSlots(const Position& position) const;
   int evaluateCorrected(const Position& position) const;
+  int corrected(const Position& position, int raw) const;
   void updateCorrection(const Position& position, int difference, int depth);
   void updateCaptureHistory(Move move, int depth);
   void updateCutoffTables(Color color, Move move, Move prev_move, int depth, int ply);

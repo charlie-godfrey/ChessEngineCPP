@@ -9,35 +9,37 @@ namespace aurora {
 // Margins are in centipawns. searchParamList() names them all for the JSON files
 // and the tuning tools.
 struct SearchParams {
-  int aspiration_window = 28;
+  int aspiration_window = 40;
 
   int rfp_max_depth = 8;  // Reverse futility pruning.
-  int rfp_margin = 80;    // Per depth.
-  int razor_margin = 300;  // Per depth.
-  int futility_margin_per_depth = 250;
-  int probcut_margin = 400;
+  int rfp_margin = 112;    // Per depth.
+  int razor_margin = 389;  // Per depth.
+  int futility_margin_per_depth = 227;
+  int probcut_margin = 580;
 
   int null_reduction_base = 4;
   int null_reduction_extra = 1;
   int null_reduction_depth_threshold = 6;
 
-  int lmp_base = 3;
+  int lmp_base = 8;
   int lmp_depth_sq_coeff = 1;
 
   int lmr_min_depth = 3;
   int lmr_move_threshold = 1;
-  int lmr_base = 75;      // Hundredths of a ply.
-  int lmr_divisor = 225;  // Hundredths. Larger reduces late moves less.
-  int lmr_history_divisor = 6000;  // History worth one ply of reduction.
+  int lmr_base = 97;      // Hundredths of a ply.
+  int lmr_divisor = 184;  // Hundredths. Larger reduces late moves less.
+  int lmr_history_divisor = 6574;  // History worth one ply of reduction.
 
-  int singular_margin = 32;  // Per depth, in sixteenths of a centipawn.
+  int singular_margin = 50;  // Per depth, in sixteenths of a centipawn.
   int check_extension = 1;
 
-  int history_bonus = 120;  // Per depth.
-  int history_bonus_max = 1200;
-  int correction_weight = 32;
+  int history_bonus = 107;  // Per depth.
+  int history_bonus_max = 883;
+  int correction_weight = 55;
+  int see_quiet_margin = 20;     // Quiet moves losing more than this * depth^2 are skipped.
+  int see_capture_margin = 100;  // Captures losing more than this * depth are skipped.
 
-  int delta_margin = 200;
+  int delta_margin = 314;
   int quiescence_max_depth = 14;
   int q_check_extension = 1;
   int q_extension_margin = 2;
