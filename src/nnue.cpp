@@ -23,6 +23,7 @@ struct Network {
   alignas(64) Side feature_bias;
   alignas(64) std::array<std::array<Side, 2>, kOutputBuckets> output_weights;  // [own, opponent]
   std::array<std::int32_t, kOutputBuckets> output_bias;
+  std::array<std::uint8_t, kPositionKinds> head;  // Output head of each kind of position.
 };
 
 // Far beyond any real evaluation, and safely below the mate scores.
@@ -42,18 +43,45 @@ int view_of(const Position& position, int perspective) {
   return kingView(perspective, square_index(position.king_square(static_cast<Color>(perspective))));
 }
 
-void refresh(const Position& position, Accumulator& acc, int perspective) {
+// Builds a side's accumulator from the cached one for its king view, adding and
+// removing only the pieces that differ, and leaves the result in the cache.
+void refresh(const Position& position, NnueState& state, Accumulator& acc, int perspective) {
+  std::unique_ptr<RefreshCache>& cache = state.cache_slot.cache;
+  if (!cache || cache->network_id != g_network_id) {
+    if (!cache) cache = std::make_unique<RefreshCache>();
+    for (auto& side : cache->entries) {
+      for (auto& entry : side) {
+        entry.values = g_network->feature_bias;
+        entry.pieces = {};
+      }
+    }
+    cache->network_id = g_network_id;
+  }
   const int view = acc.view[perspective];
-  Side& values = acc.values[perspective];
-  values = g_network->feature_bias;
-  Bitboard occ = position.occ_all();
-  while (occ) {
-    const Square square = static_cast<Square>(pop_lsb(occ));
-    const Side& weights = weights_for(perspective, view, position.piece_on(square), square);
-    for (int i = 0; i < kAccDim; ++i) {
-      values[i] = static_cast<std::int16_t>(values[i] + weights[i]);
+  RefreshCache::Entry& entry = cache->entries[perspective][view];
+  Side& values = entry.values;
+  for (int color = 0; color < 2; ++color) {
+    for (int type = 0; type < 6; ++type) {
+      const Bitboard now =
+          position.pieces(static_cast<Color>(color), static_cast<PieceType>(type));
+      Bitboard& before = entry.pieces[color * 6 + type];
+      const Piece piece = make_piece(static_cast<Color>(color), static_cast<PieceType>(type));
+      Bitboard added = now & ~before;
+      Bitboard removed = before & ~now;
+      while (added) {
+        const Square square = static_cast<Square>(pop_lsb(added));
+        const Side& weights = weights_for(perspective, view, piece, square);
+        for (int i = 0; i < kAccDim; ++i) values[i] = static_cast<std::int16_t>(values[i] + weights[i]);
+      }
+      while (removed) {
+        const Square square = static_cast<Square>(pop_lsb(removed));
+        const Side& weights = weights_for(perspective, view, piece, square);
+        for (int i = 0; i < kAccDim; ++i) values[i] = static_cast<std::int16_t>(values[i] - weights[i]);
+      }
+      before = now;
     }
   }
+  acc.values[perspective] = values;
   acc.computed[perspective] = true;
 }
 
@@ -127,7 +155,7 @@ const Accumulator& current_accumulator(const Position& position, NnueState& stat
     } else {
       // Start here and fill in the positions before it too, back to the last king
       // view change, so that their other continuations need not start over.
-      refresh(position, stack[last], p);
+      refresh(position, state, stack[last], p);
       for (std::size_t i = last; i > 0 && stack[i - 1].view[p] == stack[i].view[p] &&
                                  !stack[i - 1].computed[p];
            --i) {
@@ -197,10 +225,15 @@ bool load(std::istream& in) {
   read(network->feature_bias.data(), sizeof(network->feature_bias));
   read(network->output_weights.data(), sizeof(network->output_weights));
   read(network->output_bias.data(), sizeof(network->output_bias));
+  read(network->head.data(), sizeof(network->head));
   if (!in || in.peek() != std::istream::traits_type::eof()) {
     return false;
   }
 
+  if (std::any_of(network->head.begin(), network->head.end(),
+                  [](std::uint8_t head) { return head >= kOutputBuckets; })) {
+    return false;
+  }
   // Refuse anything that could overflow the inference sums.
   if (!within(network->feature_weights[0].data(), kFeatureDim * kAccDim, kMaxFeatureWeight) ||
       !within(network->feature_bias.data(), kAccDim, kMaxFeatureWeight) ||
@@ -260,7 +293,18 @@ void pop(NnueState& state) {
 int evaluate(const Position& position) {
   const Accumulator& acc = current_accumulator(position, position.nnue_state());
   const int stm = static_cast<int>(position.side_to_move());
-  const int bucket = outputBucket(popcount(position.occ_all()));
+  const auto officers = [&](Color color) {
+    return popcount(position.occ(color) & ~position.pieces(color, PieceType::Pawn) &
+                    ~position.pieces(color, PieceType::King));
+  };
+  const Color us = position.side_to_move();
+  const int kind = positionKind(
+      popcount(position.occ_all()), position.pieces(us, PieceType::Queen) != 0,
+      position.pieces(opposite(us), PieceType::Queen) != 0,
+      pawnLayout(position.pieces(Color::White, PieceType::Pawn) |
+                 position.pieces(Color::Black, PieceType::Pawn)),
+      std::max(officers(Color::White), officers(Color::Black)) >= 2);
+  const int bucket = g_network->head[kind];
   const auto& output = g_network->output_weights[bucket];
   const std::int64_t sum =
       activate(acc.values[stm], output[0]) + activate(acc.values[stm ^ 1], output[1]);

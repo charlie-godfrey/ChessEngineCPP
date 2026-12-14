@@ -19,3 +19,6 @@ tuning_result*.json
 .idea/
 .vscode/
 *.swp
+
+# Files the tests write while they run
+*.tmp

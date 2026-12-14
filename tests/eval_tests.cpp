@@ -46,6 +46,9 @@ nnue_tools::Model random_model(std::uint32_t seed) {
   // hidden values reach both ends of their range.
   for (float& value : model.values) value *= 6.0f;
   for (int b = 0; b < nnue::kOutputBuckets; ++b) model.outputBias(b) = 0.1f * (b - 3);
+  for (int kind = 0; kind < nnue::kPositionKinds; ++kind) {
+    model.head[kind] = static_cast<std::uint8_t>(kind * 7 % nnue::kOutputBuckets);
+  }
   model.clip();
   // Round to what the file can hold, so that the engine has no excuse to differ.
   for (std::size_t i = 0; i < nnue_tools::Model::kSize; ++i) {
@@ -191,13 +194,13 @@ void test_gradients() {
   nnue_tools::backward(model, features, acc, 1.0f, gradient);
 
   using nnue_tools::Model;
-  std::vector<std::size_t> checked = {Model::kOutputBiasAt + features.bucket};
+  std::vector<std::size_t> checked = {Model::kOutputBiasAt + model.head[features.kind]};
   for (std::size_t i = 0; i < nnue::kAccDim; i += 5) {
     checked.push_back(static_cast<std::size_t>(features.index[0][3]) * nnue::kAccDim + i);
     checked.push_back(static_cast<std::size_t>(features.index[1][7]) * nnue::kAccDim + i);
     checked.push_back(Model::kBiasAt + i);
-    checked.push_back(Model::outputAt(features.bucket, 0) + i);
-    checked.push_back(Model::outputAt(features.bucket, 1) + i);
+    checked.push_back(Model::outputAt(model.head[features.kind], 0) + i);
+    checked.push_back(Model::outputAt(model.head[features.kind], 1) + i);
   }
   const float centre = nnue_tools::forward(model, features, acc);
   int mismatches = 0;

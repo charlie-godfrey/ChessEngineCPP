@@ -26,6 +26,7 @@ struct Model {
   static constexpr std::size_t kSize = kOutputBiasAt + nnue::kOutputBuckets;
 
   std::vector<float> values = std::vector<float>(kSize, 0.0f);
+  std::array<std::uint8_t, nnue::kPositionKinds> head{};  // Output head of each kind.
 
   float* feature(int index) {
     return values.data() + static_cast<std::size_t>(index) * nnue::kAccDim;
@@ -65,12 +66,44 @@ struct Model {
   }
 };
 
+// Gives each of the commonest kinds of position its own output head, and each other
+// kind the head of the most similar common one. `counts` is how often each kind
+// occurs; kinds seen fewer than `minimum` times never get a head of their own.
+inline std::array<std::uint8_t, nnue::kPositionKinds> chooseHeads(
+    const std::array<std::uint64_t, nnue::kPositionKinds>& counts, std::uint64_t minimum) {
+  std::array<int, nnue::kPositionKinds> order;
+  for (int i = 0; i < nnue::kPositionKinds; ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return counts[a] > counts[b]; });
+  std::vector<int> owners;  // The kind that owns each head.
+  for (int kind : order) {
+    if (static_cast<int>(owners.size()) == nnue::kOutputBuckets) break;
+    if (counts[kind] >= minimum || owners.empty()) owners.push_back(kind);
+  }
+  // Kinds are ((band * 4 + queens) * 3 + layout) * 2 + many.
+  const auto distance = [](int a, int b) {
+    const int band = std::abs(a / 24 - b / 24);
+    const int qa = a / 6 % 4, qb = b / 6 % 4;
+    return band * 16 + ((qa ^ qb) & 2 ? 4 : 0) + ((qa ^ qb) & 1 ? 4 : 0) +
+           (a / 2 % 3 != b / 2 % 3 ? 2 : 0) + (a % 2 != b % 2 ? 1 : 0);
+  };
+  std::array<std::uint8_t, nnue::kPositionKinds> head{};
+  for (int kind = 0; kind < nnue::kPositionKinds; ++kind) {
+    int best = 0;  // Owners are in order of frequency, so ties go to the commoner.
+    for (int h = 1; h < static_cast<int>(owners.size()); ++h) {
+      if (distance(kind, owners[h]) < distance(kind, owners[best])) best = h;
+    }
+    head[kind] = static_cast<std::uint8_t>(best);
+  }
+  return head;
+}
+
 using Hidden = std::array<std::array<float, nnue::kAccDim>, 2>;
 
 // Returns the raw output (1.0 is kScoreScale centipawns) for the side to move and
 // leaves the accumulators, before activation, in `acc`.
 inline float forward(const Model& model, const Features& features, Hidden& acc) {
-  float out = model.outputBias(features.bucket);
+  const int bucket = model.head[features.kind];
+  float out = model.outputBias(bucket);
   for (int view = 0; view < 2; ++view) {
     float* values = acc[view].data();
     std::copy_n(model.bias(), nnue::kAccDim, values);
@@ -78,7 +111,7 @@ inline float forward(const Model& model, const Features& features, Hidden& acc) 
       const float* weights = model.feature(features.index[view][n]);
       for (int i = 0; i < nnue::kAccDim; ++i) values[i] += weights[i];
     }
-    const float* weights = model.output(features.bucket, view);
+    const float* weights = model.output(bucket, view);
     float sum = 0.0f;
     for (int i = 0; i < nnue::kAccDim; ++i) {
       const float h = std::min(1.0f, std::max(0.0f, values[i]));
@@ -93,11 +126,12 @@ inline float forward(const Model& model, const Features& features, Hidden& acc) 
 // from forward() on the same features.
 inline void backward(const Model& model, const Features& features, const Hidden& acc,
                      float output_gradient, Model& gradient) {
-  gradient.outputBias(features.bucket) += output_gradient;
+  const int bucket = model.head[features.kind];
+  gradient.outputBias(bucket) += output_gradient;
   for (int view = 0; view < 2; ++view) {
     const float* values = acc[view].data();
-    const float* weights = model.output(features.bucket, view);
-    float* weight_gradient = gradient.output(features.bucket, view);
+    const float* weights = model.output(bucket, view);
+    float* weight_gradient = gradient.output(bucket, view);
     std::array<float, nnue::kAccDim> d;
     for (int i = 0; i < nnue::kAccDim; ++i) {
       const float h = std::min(1.0f, std::max(0.0f, values[i]));
@@ -133,6 +167,7 @@ inline bool saveNetwork(const Model& model, const std::string& path) {
   out.write(reinterpret_cast<const char*>(weights.data()),
             static_cast<std::streamsize>(weights.size() * sizeof(weights[0])));
   out.write(reinterpret_cast<const char*>(output_bias.data()), sizeof(output_bias));
+  out.write(reinterpret_cast<const char*>(model.head.data()), sizeof(model.head));
   out.close();
   return static_cast<bool>(out);
 }

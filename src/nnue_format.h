@@ -12,15 +12,20 @@
 //   score:             kScoreScale * (out_bias[b] + own h . out[b][0]
 //                                                 + opponent h . out[b][1])
 //
-// "Own" is the side to move, and b is the output bucket, set by how many pieces
-// are left. In the file, feature weights and biases are multiplied by kQA, output
-// weights by kQB and output biases by kQA * kQB.
+// "Own" is the side to move, and b is the output head, chosen as Stockfish chooses
+// its layer stack: from the stage of the game, which sides have a queen, where the
+// pawns are and whether either side has two or more pieces. That makes 192 kinds
+// of position, and a table in the network file maps each to one of the heads, so
+// that rare kinds share the head of a similar common one. In the file, feature
+// weights and biases are multiplied by kQA, output weights by kQB and output biases
+// by kQA * kQB.
 namespace aurora::nnue {
 
 constexpr int kPieceFeatures = 12 * 64;
-constexpr int kKingZones = 5;
+constexpr int kKingZones = 3;
 constexpr int kFeatureDim = kKingZones * kPieceFeatures;
-constexpr int kOutputBuckets = 8;
+constexpr int kPositionKinds = 192;
+constexpr int kOutputBuckets = 32;
 // Set by the AURORA_NNUE_ACC_DIM build option; a multiple of 256.
 #ifndef AURORA_NNUE_ACC_DIM
 #define AURORA_NNUE_ACC_DIM 256
@@ -39,10 +44,11 @@ constexpr int kMaxOutputWeight = 32767 / kQA;
 
 // File layout: header, feature weights [kFeatureDim][kAccDim], feature bias
 // [kAccDim] and output weights [kOutputBuckets][2][kAccDim], all int16, then the
-// int32 output biases [kOutputBuckets].
+// int32 output biases [kOutputBuckets] and the uint8 head of each kind of
+// position [kPositionKinds].
 struct NnueHeader {
   char magic[8] = {'A', 'U', 'R', 'N', 'N', 'U', 'E', '\0'};
-  std::uint32_t version = 4;
+  std::uint32_t version = 5;
   std::uint32_t feature_dim = kFeatureDim;
   std::uint32_t acc_dim = kAccDim;
   std::uint32_t output_buckets = kOutputBuckets;
@@ -52,11 +58,10 @@ struct NnueHeader {
 };
 
 // King zones, seen from the side's own end with the king on files a-d (the board
-// is mirrored when it is on e-h). Rank 1 is split into the corner, where a
-// castled king stands, and the centre.
-//   rank 1: a-b zone 0, c-d zone 1;  rank 2: zone 2;  ranks 3-4: zone 3;  5-8: zone 4
+// is mirrored when it is on e-h): the corner of rank 1, where a castled king
+// stands; the rest of ranks 1-2; and everything further up.
 constexpr int kingZone(int rank, int file) {
-  return rank == 0 ? (file < 2 ? 0 : 1) : rank == 1 ? 2 : rank < 4 ? 3 : 4;
+  return rank == 0 && file < 2 ? 0 : rank < 2 ? 1 : 2;
 }
 
 // How a side's view depends on its king: the zone times two, plus 1 if mirrored.
@@ -78,10 +83,23 @@ constexpr int featureIndex(int perspective, int view, int color, int type, int s
   return (view >> 1) * kPieceFeatures + ((color == perspective ? 0 : 6) + type) * 64 + oriented;
 }
 
-// Output buckets by the number of pieces on the board, kings included.
-constexpr int outputBucket(int pieces) {
-  const int bucket = (pieces - 2) / 4;
-  return bucket < 0 ? 0 : bucket >= kOutputBuckets ? kOutputBuckets - 1 : bucket;
+constexpr int kKingViews = kKingZones * 2;
+
+// The kind of position, 0 to kPositionKinds - 1. `pieces` counts everything on the
+// board; `layout` is 0 with pawns on both halves (files a-d and e-h), 1 with pawns
+// on one half only and 2 with no pawns; `many` is whether either side has two or
+// more pieces other than pawns and king.
+constexpr int positionKind(int pieces, bool own_queen, bool opponent_queen, int layout,
+                           bool many) {
+  const int band = (pieces - 1) / 4 < 7 ? (pieces - 1) / 4 : 7;
+  const int queens = 2 * (own_queen ? 1 : 0) + (opponent_queen ? 1 : 0);
+  return ((band * 4 + queens) * 3 + layout) * 2 + (many ? 1 : 0);
+}
+
+constexpr std::uint64_t kQueenSide = 0x0f0f0f0f0f0f0f0full;  // Files a-d.
+
+constexpr int pawnLayout(std::uint64_t pawns) {
+  return !pawns ? 2 : (pawns & kQueenSide) && (pawns & ~kQueenSide) ? 0 : 1;
 }
 
 }  // namespace aurora::nnue

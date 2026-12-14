@@ -198,6 +198,34 @@ int main(int argc, char** argv) {
 
   Model model;
   model.randomise(options.seed);
+  {
+    // The file is shuffled, so its first 20 million records show how common each
+    // kind of position is. A head needs at least 0.2% of the positions.
+    std::array<std::uint64_t, nnue::kPositionKinds> counts{};
+    std::ifstream sample(options.data, std::ios::binary);
+    std::vector<Record> records(1 << 20);
+    std::uint64_t seen = 0;
+    while (seen < 20000000 && sample.read(reinterpret_cast<char*>(records.data()),
+                                          static_cast<std::streamsize>(records.size() * sizeof(Record)))) {
+      for (const Record& record : records) ++counts[featuresOf(record).kind];
+      seen += records.size();
+    }
+    if (seen == 0) {
+      for (const Record& record : held_out) ++counts[featuresOf(record).kind];
+      seen = held_out.size();
+    }
+    model.head = chooseHeads(counts, seen / 500);
+    std::uint64_t own = 0;
+    for (int kind = 0; kind < nnue::kPositionKinds; ++kind) {
+      bool owner = true;
+      for (int other = 0; other < nnue::kPositionKinds; ++other) {
+        if (model.head[other] == model.head[kind] && counts[other] > counts[kind]) owner = false;
+      }
+      if (owner && counts[kind] >= seen / 500) own += counts[kind];
+    }
+    std::cout << "Output heads: " << 100.0 * static_cast<double>(own) / static_cast<double>(seen)
+              << "% of positions are of a kind with its own head" << std::endl;
+  }
   Model first_moment, second_moment;
   std::vector<Model> gradients(options.threads);
   std::vector<double> losses(options.threads, 0.0);  // For the current batch.

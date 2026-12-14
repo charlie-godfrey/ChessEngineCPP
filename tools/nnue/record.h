@@ -50,14 +50,21 @@ void forEachPiece(const Record& record, Visit visit) {
 struct Features {
   std::array<std::array<std::uint16_t, 32>, 2> index;  // [own view, opponent's view]
   int count = 0;
-  int bucket = 0;  // Output bucket.
+  int kind = 0;  // nnue::positionKind()
 };
 
 // Side 0 is the side to move, which a record always shows as White.
 inline Features featuresOf(const Record& record) {
   int kings[2] = {0, 0};
+  bool queens[2] = {false, false};
+  int officers[2] = {0, 0};
+  std::uint64_t pawns = 0;
   forEachPiece(record, [&](int code, int square) {
-    if (code % 6 == 5) kings[code / 6] = square;
+    const int type = code % 6;
+    if (type == 5) kings[code / 6] = square;
+    if (type == 4) queens[code / 6] = true;
+    if (type == 0) pawns |= std::uint64_t{1} << square;
+    if (type >= 1 && type <= 4) ++officers[code / 6];
   });
   const int views[2] = {nnue::kingView(0, kings[0]), nnue::kingView(1, kings[1])};
   Features features;
@@ -68,7 +75,9 @@ inline Features featuresOf(const Record& record) {
     }
     ++features.count;
   });
-  features.bucket = nnue::outputBucket(features.count);
+  features.kind = nnue::positionKind(features.count, queens[0], queens[1],
+                                     nnue::pawnLayout(pawns),
+                                     std::max(officers[0], officers[1]) >= 2);
   return features;
 }
 

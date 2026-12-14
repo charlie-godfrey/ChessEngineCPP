@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,8 +43,32 @@ struct Accumulator {
 // One accumulator per move made, so undoing a move is just a pop. Entries are only
 // computed when a position is evaluated. Stays empty while NNUE is off, which
 // keeps Position cheap to copy.
+// The last accumulator built for each side and king view, with the board it was
+// built from. Rebuilding for that view then only has to apply the differences.
+struct RefreshCache {
+  struct Entry {
+    alignas(64) std::array<std::int16_t, kAccDim> values;
+    std::array<std::uint64_t, 12> pieces{};  // [color * 6 + type]
+  };
+  std::array<std::array<Entry, kKingViews>, 2> entries;  // [perspective][view]
+  std::uint32_t network_id = 0;
+};
+
+// Each entry records the board it stands for, so a cache is right for any position.
+// Copies start without one rather than share it, as copies may go to other threads.
+class CacheSlot {
+ public:
+  CacheSlot() = default;
+  CacheSlot(const CacheSlot&) {}
+  CacheSlot& operator=(const CacheSlot&) { return *this; }
+  CacheSlot(CacheSlot&&) noexcept = default;
+  CacheSlot& operator=(CacheSlot&&) noexcept = default;
+  std::unique_ptr<RefreshCache> cache;  // Made on first use.
+};
+
 struct NnueState {
   std::vector<Accumulator> stack;
+  CacheSlot cache_slot;
   std::size_t size = 0;
   std::uint32_t network_id = 0;  // Network the accumulators were built from.
 };
