@@ -148,6 +148,70 @@ inline void backward(const Model& model, const Features& features, const Hidden&
   }
 }
 
+// The trainer splits a batch's work by accumulator column rather than by position:
+// each thread owns columns [first, last) of every weight row, so threads never write
+// to the same weights and need no gradient copies of their own. `pairs` lists
+// position * 2 + side, ideally grouped by king zone so that the rows in use stay in
+// the cache.
+
+// Adds each pair's share of the output, from columns [first, last), to out[position],
+// and keeps the accumulators, before activation, in row position * 2 + side of
+// `hidden` (kAccDim floats a row) for backwardColumns().
+inline void forwardColumns(const Model& model, const Features* features,
+                           const std::uint32_t* pairs, std::size_t count, int first, int last,
+                           float* out, float* hidden) {
+  const int width = last - first;
+  for (std::size_t k = 0; k < count; ++k) {
+    const Features& f = features[pairs[k] >> 1];
+    const int side = static_cast<int>(pairs[k] & 1);
+    float* values = hidden + static_cast<std::size_t>(pairs[k]) * nnue::kAccDim + first;
+    std::copy_n(model.bias() + first, width, values);
+    for (int n = 0; n < f.count; ++n) {
+      const float* weights = model.feature(f.index[side][n]) + first;
+      for (int i = 0; i < width; ++i) values[i] += weights[i];
+    }
+    const float* weights = model.output(model.head[f.kind], side) + first;
+    float sum = 0.0f;
+    for (int i = 0; i < width; ++i) {
+      const float h = std::min(1.0f, std::max(0.0f, values[i]));
+      sum += h * h * weights[i];
+    }
+    out[pairs[k] >> 1] += sum;
+  }
+}
+
+// Adds to `gradient`, in columns [first, last) only, what backward() would for each
+// pair, given each position's d(loss)/d(output) in output_gradient. The output
+// biases are left to the caller.
+inline void backwardColumns(const Model& model, const Features* features,
+                            const std::uint32_t* pairs, std::size_t count, int first,
+                            int last, const float* output_gradient, const float* hidden,
+                            Model& gradient) {
+  alignas(64) std::array<float, nnue::kAccDim> d;
+  const int width = last - first;
+  float* bias_gradient = gradient.bias() + first;
+  for (std::size_t k = 0; k < count; ++k) {
+    const std::uint32_t position = pairs[k] >> 1;
+    const Features& f = features[position];
+    const int side = static_cast<int>(pairs[k] & 1);
+    const float g = output_gradient[position];
+    const float* values = hidden + static_cast<std::size_t>(pairs[k]) * nnue::kAccDim + first;
+    const int bucket = model.head[f.kind];
+    const float* weights = model.output(bucket, side) + first;
+    float* weight_gradient = gradient.output(bucket, side) + first;
+    for (int i = 0; i < width; ++i) {
+      const float h = std::min(1.0f, std::max(0.0f, values[i]));
+      weight_gradient[i] += g * h * h;
+      d[i] = values[i] < 1.0f ? g * weights[i] * 2.0f * h : 0.0f;
+      bias_gradient[i] += d[i];
+    }
+    for (int n = 0; n < f.count; ++n) {
+      float* feature_gradient = gradient.feature(f.index[side][n]) + first;
+      for (int i = 0; i < width; ++i) feature_gradient[i] += d[i];
+    }
+  }
+}
+
 // Converts to fixed point and writes the file the engine loads.
 inline bool saveNetwork(const Model& model, const std::string& path) {
   std::vector<std::int16_t> weights(Model::kOutputBiasAt);

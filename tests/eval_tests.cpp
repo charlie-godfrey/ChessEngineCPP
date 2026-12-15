@@ -232,6 +232,57 @@ void test_gradients() {
   std::cout << "[OK] Training gradients\n";
 }
 
+// The trainer's column-by-column passes must add up to the same outputs and
+// gradients as forward() and backward(), however the columns are split.
+void test_column_passes() {
+  const nnue_tools::Model model = random_model(4);
+  std::vector<nnue_tools::Features> features;
+  for (const char* fen : kFens) {
+    Position position;
+    CHECK(position.setFromFEN(fen));
+    features.push_back(nnue_tools::featuresOf(nnue_tools::makeRecord(position, 0)));
+  }
+  const std::size_t n = features.size();
+  std::vector<std::uint32_t> pairs;
+  for (std::size_t p = 0; p < n; ++p) {
+    pairs.push_back(static_cast<std::uint32_t>(p * 2 + 1));  // Any order will do.
+    pairs.push_back(static_cast<std::uint32_t>(p * 2));
+  }
+  std::vector<float> slope(n);
+  nnue_tools::Model expected;
+  std::fill(expected.values.begin(), expected.values.end(), 0.0f);
+  std::vector<float> outputs(n);
+  for (std::size_t p = 0; p < n; ++p) {
+    nnue_tools::Hidden acc;
+    outputs[p] = nnue_tools::forward(model, features[p], acc);
+    slope[p] = 0.25f + 0.1f * static_cast<float>(p);
+    nnue_tools::backward(model, features[p], acc, slope[p], expected);
+  }
+  const int splits[] = {0, 8, 64, nnue::kAccDim / 2, nnue::kAccDim - 8, nnue::kAccDim};
+  std::vector<float> sums(n, 0.0f);
+  nnue_tools::Model gradient;
+  std::fill(gradient.values.begin(), gradient.values.end(), 0.0f);
+  std::vector<float> hidden(2 * n * nnue::kAccDim);
+  for (std::size_t s = 0; s + 1 < std::size(splits); ++s) {
+    nnue_tools::forwardColumns(model, features.data(), pairs.data(), pairs.size(), splits[s],
+                               splits[s + 1], sums.data(), hidden.data());
+    nnue_tools::backwardColumns(model, features.data(), pairs.data(), pairs.size(),
+                                splits[s], splits[s + 1], slope.data(), hidden.data(), gradient);
+  }
+  for (std::size_t p = 0; p < n; ++p) {
+    const float out = sums[p] + model.outputBias(model.head[features[p].kind]);
+    CHECK(std::abs(out - outputs[p]) < 1e-3f * (1.0f + std::abs(outputs[p])));
+    gradient.outputBias(model.head[features[p].kind]) += slope[p];
+  }
+  float worst = 0.0f;
+  for (std::size_t i = 0; i < nnue_tools::Model::kSize; ++i) {
+    worst = std::max(worst, std::abs(gradient.values[i] - expected.values[i]) /
+                                (1.0f + std::abs(expected.values[i])));
+  }
+  CHECK(worst < 1e-4f);
+  std::cout << "[OK] Trainer column passes\n";
+}
+
 void test_default_network() {
   CHECK(nnue::loadDefault());
   nnue::setEnabled(true);
@@ -293,6 +344,7 @@ int main() {
   test_nnue_incremental_updates();
   test_engine_matches_trainer();
   test_gradients();
+  test_column_passes();
   std::remove(kPath.c_str());
   return 0;
 }

@@ -226,8 +226,13 @@ int main(int argc, char** argv) {
     std::cout << "Output heads: " << 100.0 * static_cast<double>(own) / static_cast<double>(seen)
               << "% of positions are of a kind with its own head" << std::endl;
   }
-  Model first_moment, second_moment;
-  std::vector<Model> gradients(options.threads);
+  Model first_moment, second_moment, gradient;
+  const int threads = options.threads;
+  std::vector<Features> features(options.batch);
+  std::vector<std::uint32_t> pairs(2 * options.batch);  // position * 2 + side, by king zone
+  std::vector<std::vector<float>> partial(threads, std::vector<float>(options.batch));
+  std::vector<float> output_gradient(options.batch);
+  std::vector<float> hidden(2 * options.batch * nnue::kAccDim);
   std::vector<double> losses(options.threads, 0.0);  // For the current batch.
   double loss_sum = 0.0;                             // Since the last report.
   double usual_loss = 0.0;                           // Moving average per batch.
@@ -289,25 +294,74 @@ int main(int argc, char** argv) {
       if (!saveNetwork(best, options.out)) std::cerr << "Cannot write " << options.out << std::endl;
     }
   };
-  std::barrier gradients_ready(options.threads);
-  std::barrier batch_done(options.threads, after_batch);
+  // Groups the pairs by the king zone their rows belong to.
+  const auto group_pairs = [&]() noexcept {
+    std::array<std::size_t, nnue::kKingZones + 1> starts{};
+    const auto zone = [&](std::size_t p, int side) {
+      return features[p].index[side][0] / nnue::kPieceFeatures;
+    };
+    for (std::size_t p = 0; p < options.batch; ++p) {
+      for (int side = 0; side < 2; ++side) ++starts[zone(p, side) + 1];
+    }
+    for (int z = 0; z < nnue::kKingZones; ++z) starts[z + 1] += starts[z];
+    for (std::size_t p = 0; p < options.batch; ++p) {
+      for (int side = 0; side < 2; ++side) {
+        pairs[starts[zone(p, side)]++] = static_cast<std::uint32_t>(p * 2 + side);
+      }
+    }
+  };
+  // The output biases' gradients, which every column shares.
+  const auto output_bias_gradients = [&]() noexcept {
+    for (int b = 0; b < nnue::kOutputBuckets; ++b) gradient.outputBias(b) = 0.0f;
+    for (std::size_t p = 0; p < options.batch; ++p) {
+      gradient.outputBias(model.head[features[p].kind]) += output_gradient[p];
+    }
+  };
+  std::barrier features_ready(threads, group_pairs);
+  std::barrier outputs_ready(threads);
+  std::barrier errors_ready(threads, output_bias_gradients);
+  std::barrier gradients_ready(threads);
+  std::barrier batch_done(threads, after_batch);
 
-  parallel(options.threads, Model::kSize, [&](int t, std::size_t begin, std::size_t end) {
-    Model& gradient = gradients[t];
-    Hidden acc;
+  parallel(threads, Model::kSize, [&](int t, std::size_t begin, std::size_t end) {
+    // This thread's columns, in whole cache lines.
+    const int first = nnue::kAccDim / 16 * t / threads * 16;
+    const int last = nnue::kAccDim / 16 * (t + 1) / threads * 16;
+    const std::size_t mine = options.batch * t / threads;
+    const std::size_t mine_end = options.batch * (t + 1) / threads;
+    std::vector<float>& out = partial[t];
     for (std::size_t n = 0; n < batches; ++n) {
-      std::fill(gradient.values.begin(), gradient.values.end(), 0.0f);
+      for (std::size_t p = mine; p < mine_end; ++p) features[p] = featuresOf(chunk[at + p]);
+      std::fill(out.begin(), out.end(), 0.0f);
+      for (int f = 0; f < nnue::kFeatureDim; ++f) {
+        std::fill_n(gradient.feature(f) + first, last - first, 0.0f);
+      }
+      std::fill_n(gradient.bias() + first, last - first, 0.0f);
+      for (int b = 0; b < nnue::kOutputBuckets; ++b) {
+        for (int side = 0; side < 2; ++side) {
+          std::fill_n(gradient.output(b, side) + first, last - first, 0.0f);
+        }
+      }
+      features_ready.arrive_and_wait();
+
+      forwardColumns(model, features.data(), pairs.data(), pairs.size(), first, last,
+                     out.data(), hidden.data());
+      outputs_ready.arrive_and_wait();
+
       double loss = 0.0;
-      const std::size_t first = at + options.batch * t / options.threads;
-      const std::size_t last = at + options.batch * (t + 1) / options.threads;
-      for (std::size_t i = first; i < last; ++i) {
-        const Features features = featuresOf(chunk[i]);
-        const float prediction = sigmoid(forward(model, features, acc));
-        const float error = prediction - targetOf(chunk[i]);
+      for (std::size_t p = mine; p < mine_end; ++p) {
+        float sum = model.outputBias(model.head[features[p].kind]);
+        for (int other = 0; other < threads; ++other) sum += partial[other][p];
+        const float prediction = sigmoid(sum);
+        const float error = prediction - targetOf(chunk[at + p]);
         loss += error * error;
-        backward(model, features, acc, 2.0f * error * prediction * (1.0f - prediction), gradient);
+        output_gradient[p] = 2.0f * error * prediction * (1.0f - prediction);
       }
       losses[t] = loss;
+      errors_ready.arrive_and_wait();
+
+      backwardColumns(model, features.data(), pairs.data(), pairs.size(), first, last,
+                      output_gradient.data(), hidden.data(), gradient);
       gradients_ready.arrive_and_wait();
 
       // Adam, with each thread updating its own slice of the weights.
@@ -315,11 +369,7 @@ int main(int argc, char** argv) {
       const float correct1 = 1.0f / (1.0f - std::pow(kBeta1, static_cast<float>(n + 1)));
       const float correct2 = 1.0f / (1.0f - std::pow(kBeta2, static_cast<float>(n + 1)));
       const float scale = 1.0f / static_cast<float>(options.batch);
-      float* sum = gradients[0].values.data();
-      for (int other = 1; other < options.threads; ++other) {
-        const float* values = gradients[other].values.data();
-        for (std::size_t i = begin; i < end; ++i) sum[i] += values[i];
-      }
+      const float* sum = gradient.values.data();
       float* m = first_moment.values.data();
       float* v = second_moment.values.data();
       float* w = model.values.data();
