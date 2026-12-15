@@ -12,7 +12,7 @@ endif()
 
 option(AURORA_ENABLE_LTO "Enable link-time optimization" OFF)
 option(AURORA_TUNE "Offer the search parameters as UCI options" OFF)
-set(AURORA_NNUE_ACC_DIM 512 CACHE STRING "Width of each side of the NNUE network")
+set(AURORA_NNUE_ACC_DIM 1024 CACHE STRING "Width of each side of the NNUE network")
 set(AURORA_NETWORK ${CMAKE_CURRENT_SOURCE_DIR}/networks/aurora.nnue CACHE FILEPATH
     "Network built into the engine; must match AURORA_NNUE_ACC_DIM")
 option(AURORA_MARCH_NATIVE "Enable -march=native (GCC/Clang)" OFF)
