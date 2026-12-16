@@ -4,6 +4,8 @@
 #include "position.h"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -11,6 +13,11 @@
 #include <memory>
 #include <sstream>
 #include <utility>
+#include <vector>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace aurora::nnue {
 
@@ -18,11 +25,18 @@ namespace {
 
 using Side = std::array<std::int16_t, kAccDim>;
 
+using Units = std::array<float, kHidden>;
+using UnitWeights = std::array<std::int16_t, kHidden>;  // Times kQH.
+
 struct Network {
   alignas(64) std::array<Side, kFeatureDim> feature_weights;
   alignas(64) Side feature_bias;
-  alignas(64) std::array<std::array<Side, 2>, kOutputBuckets> output_weights;  // [own, opponent]
-  std::array<std::int32_t, kOutputBuckets> output_bias;
+  // [head][input][unit]: inputs are the own side's kAccDim / 2 activations, then
+  // the opponent's. Kept input by input so that a zero activation costs nothing.
+  alignas(64) std::array<std::array<UnitWeights, kAccDim>, kOutputBuckets> hidden_weights;
+  std::array<std::array<float, kHidden>, kOutputBuckets> hidden_bias;
+  std::array<std::array<float, kHidden>, kOutputBuckets> output_weights;
+  std::array<float, kOutputBuckets> output_bias;
   std::array<std::uint8_t, kPositionKinds> head;  // Output head of each kind of position.
 };
 
@@ -166,21 +180,105 @@ const Accumulator& current_accumulator(const Position& position, NnueState& stat
   return stack[last];
 }
 
-// Sum of weight * clamp(value, 0, kQA)^2. clamped * weight fits 16 bits, which lets
-// the compiler use its fastest multiply-and-add instructions. Each block of 256
-// fits 32 bits: 256 * 255 * (255 * 128) < 2^31.
-std::int64_t activate(const Side& values, const Side& weights) {
-  std::int64_t total = 0;
-  for (int block = 0; block < kAccDim; block += 256) {
-    std::int32_t sum = 0;
-    for (int i = block; i < block + 256; ++i) {
-      const std::int16_t clamped = std::clamp<std::int16_t>(values[i], 0, kQA);
-      const std::int16_t product = static_cast<std::int16_t>(clamped * weights[i]);
-      sum += product * clamped;
-    }
-    total += sum;
+// Bit k is set when values[k] > 0, for the 64 values from `values`.
+std::uint64_t positiveMask(const std::int16_t* values) {
+#if defined(__AVX2__)
+  std::uint64_t mask = 0;
+  const __m256i zero = _mm256_setzero_si256();
+  for (int k = 0; k < 64; k += 32) {
+    const __m256i low = _mm256_cmpgt_epi16(
+        _mm256_load_si256(reinterpret_cast<const __m256i*>(values + k)), zero);
+    const __m256i high = _mm256_cmpgt_epi16(
+        _mm256_load_si256(reinterpret_cast<const __m256i*>(values + k + 16)), zero);
+    // Packing to bytes interleaves the two halves by 128-bit lane; put them back.
+    const __m256i bytes = _mm256_permute4x64_epi64(_mm256_packs_epi16(low, high), 0xd8);
+    mask |= static_cast<std::uint64_t>(static_cast<std::uint32_t>(_mm256_movemask_epi8(bytes)))
+            << k;
   }
-  return total;
+  return mask;
+#else
+  std::uint64_t mask = 0;
+  for (int k = 0; k < 64; ++k) mask |= static_cast<std::uint64_t>(values[k] > 0) << k;
+  return mask;
+#endif
+}
+
+// For each byte, the positions of its set bits, padded to 8.
+struct BitPositions {
+  alignas(16) std::array<std::array<std::uint16_t, 8>, 256> of{};
+  constexpr BitPositions() {
+    for (int byte = 0; byte < 256; ++byte) {
+      int n = 0;
+      for (int bit = 0; bit < 8; ++bit) {
+        if (byte & (1 << bit)) of[byte][n++] = static_cast<std::uint16_t>(bit);
+      }
+    }
+  }
+};
+constexpr BitPositions kBitPositions;
+
+constexpr int kHalf = kAccDim / 2;
+
+// Lists the activations of a side that are not zero, those where values[i] and
+// values[i + kHalf] are both positive: usually only a few percent. Each byte of the
+// mask writes 8 slots and the list grows by its number of bits, which needs no
+// branch per value; `inputs` needs 8 spare slots at the end. Returns the length.
+int listActive(const Side& values, std::uint16_t* inputs) {
+  int count = 0;
+  for (int block = 0; block < kHalf; block += 64) {
+    const std::uint64_t mask =
+        positiveMask(values.data() + block) & positiveMask(values.data() + kHalf + block);
+    for (std::uint64_t rest = mask; rest; rest &= ~(std::uint64_t{0xff} << (std::countr_zero(rest) & ~7))) {
+      const int byte = std::countr_zero(rest) >> 3;
+      const unsigned bits = static_cast<unsigned>(mask >> (8 * byte)) & 0xff;
+      const std::uint16_t base = static_cast<std::uint16_t>(block + 8 * byte);
+#if defined(__SSE2__)
+      const __m128i positions =
+          _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(kBitPositions.of[bits].data())),
+                        _mm_set1_epi16(static_cast<short>(base)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(inputs + count), positions);
+#else
+      for (int k = 0; k < 8; ++k) inputs[count + k] = static_cast<std::uint16_t>(base + kBitPositions.of[bits][k]);
+#endif
+      count += std::popcount(bits);
+    }
+  }
+  return count;
+}
+
+// Adds each listed activation, clamp(values[i] / kQA, 0, 1) times the same for
+// values[i + kHalf], times its hidden weights to `z`.
+void addActive(const std::uint16_t* inputs, int count, const Side& values,
+               const UnitWeights* weights, Units& z) {
+  static_assert(kHidden == 16);
+  constexpr float kScale = 1.0f / (static_cast<float>(kQA) * kQA * kQH);
+  const auto activation = [&](int i) {
+    const int product = std::min<int>(values[i], kQA) * std::min<int>(values[i + kHalf], kQA);
+    return static_cast<float>(product) * kScale;
+  };
+#if defined(__AVX2__) && defined(__FMA__)
+  const auto low = [](__m256i w) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(w)));
+  };
+  const auto high = [](__m256i w) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(w, 1)));
+  };
+  __m256 sum[2] = {_mm256_loadu_ps(z.data()), _mm256_loadu_ps(z.data() + 8)};
+  for (int k = 0; k < count; ++k) {
+    const __m256 a = _mm256_set1_ps(activation(inputs[k]));
+    const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(weights[inputs[k]].data()));
+    sum[0] = _mm256_fmadd_ps(a, low(w), sum[0]);
+    sum[1] = _mm256_fmadd_ps(a, high(w), sum[1]);
+  }
+  _mm256_storeu_ps(z.data(), sum[0]);
+  _mm256_storeu_ps(z.data() + 8, sum[1]);
+#else
+  for (int k = 0; k < count; ++k) {
+    const float a = activation(inputs[k]);
+    const UnitWeights& w = weights[inputs[k]];
+    for (int j = 0; j < kHidden; ++j) z[j] += a * static_cast<float>(w[j]);
+  }
+#endif
 }
 
 bool within(const std::int16_t* values, std::size_t count, int limit) {
@@ -223,6 +321,10 @@ bool load(std::istream& in) {
   };
   read(network->feature_weights.data(), sizeof(network->feature_weights));
   read(network->feature_bias.data(), sizeof(network->feature_bias));
+  // Stored unit by unit as int16; turned around and into floats here.
+  std::vector<std::int16_t> hidden(static_cast<std::size_t>(kOutputBuckets) * kHidden * kAccDim);
+  read(hidden.data(), hidden.size() * sizeof(hidden[0]));
+  read(network->hidden_bias.data(), sizeof(network->hidden_bias));
   read(network->output_weights.data(), sizeof(network->output_weights));
   read(network->output_bias.data(), sizeof(network->output_bias));
   read(network->head.data(), sizeof(network->head));
@@ -237,10 +339,24 @@ bool load(std::istream& in) {
   // Refuse anything that could overflow the inference sums.
   if (!within(network->feature_weights[0].data(), kFeatureDim * kAccDim, kMaxFeatureWeight) ||
       !within(network->feature_bias.data(), kAccDim, kMaxFeatureWeight) ||
-      !within(network->output_weights[0][0].data(), kOutputBuckets * 2 * kAccDim,
-              kMaxOutputWeight)) {
+      !within(hidden.data(), hidden.size(), kMaxHiddenWeight)) {
     return false;
   }
+  for (int b = 0; b < kOutputBuckets; ++b) {
+    for (int j = 0; j < kHidden; ++j) {
+      for (int i = 0; i < kAccDim; ++i) {
+        network->hidden_weights[b][i][j] =
+            hidden[(static_cast<std::size_t>(b) * kHidden + j) * kAccDim + i];
+      }
+    }
+  }
+  const auto finite = [](const auto& values) {
+    return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });
+  };
+  for (int b = 0; b < kOutputBuckets; ++b) {
+    if (!finite(network->hidden_bias[b]) || !finite(network->output_weights[b])) return false;
+  }
+  if (!finite(network->output_bias)) return false;
 
   g_network = std::move(network);
   ++g_network_id;
@@ -305,12 +421,21 @@ int evaluate(const Position& position) {
                  position.pieces(Color::Black, PieceType::Pawn)),
       std::max(officers(Color::White), officers(Color::Black)) >= 2);
   const int bucket = g_network->head[kind];
-  const auto& output = g_network->output_weights[bucket];
-  const std::int64_t sum =
-      activate(acc.values[stm], output[0]) + activate(acc.values[stm ^ 1], output[1]);
-  const std::int64_t score =
-      (sum / kQA + g_network->output_bias[bucket]) * kScoreScale / (kQA * kQB);
-  const int clamped = static_cast<int>(std::clamp<std::int64_t>(score, -kMaxScore, kMaxScore));
+  const auto& weights = g_network->hidden_weights[bucket];
+  Units z = g_network->hidden_bias[bucket];
+  alignas(64) std::array<std::uint16_t, kHalf + 8> inputs;
+  for (int side = 0; side < 2; ++side) {
+    const Side& values = acc.values[side == 0 ? stm : stm ^ 1];
+    const int count = listActive(values, inputs.data());
+    addActive(inputs.data(), count, values, weights.data() + side * kHalf, z);
+  }
+  float out = g_network->output_bias[bucket];
+  for (int j = 0; j < kHidden; ++j) {
+    out += std::clamp(z[j], 0.0f, 1.0f) * g_network->output_weights[bucket][j];
+  }
+  const float score = std::clamp(out * kScoreScale, -static_cast<float>(kMaxScore),
+                                 static_cast<float>(kMaxScore));
+  const int clamped = static_cast<int>(std::lround(score));
   return stm == 0 ? clamped : -clamped;
 }
 

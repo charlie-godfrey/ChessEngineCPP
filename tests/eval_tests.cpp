@@ -44,17 +44,25 @@ nnue_tools::Model random_model(std::uint32_t seed) {
   model.randomise(seed);
   // Larger weights than a fresh network has, so that scores vary and some of the
   // hidden values reach both ends of their range.
-  for (float& value : model.values) value *= 6.0f;
-  for (int b = 0; b < nnue::kOutputBuckets; ++b) model.outputBias(b) = 0.1f * (b - 3);
+  for (std::size_t i = 0; i < nnue_tools::Model::kHiddenAt; ++i) model.values[i] *= 6.0f;
+  // Few activations are non-zero, so larger hidden weights keep the scores varied.
+  for (std::size_t i = nnue_tools::Model::kHiddenAt; i < nnue_tools::Model::kHiddenBiasAt; ++i) {
+    model.values[i] *= 20.0f;
+  }
+  for (std::size_t i = nnue_tools::Model::kOutputAt; i < nnue_tools::Model::kOutputBiasAt; ++i) {
+    model.values[i] *= 8.0f;
+  }
+  for (int b = 0; b < nnue::kOutputBuckets; ++b) {
+    model.outputBias(b) = 0.1f * (b - 3);
+    for (int j = 0; j < nnue::kHidden; ++j) model.hiddenBias(b, j) = 0.05f * (j % 5) - 0.05f;
+  }
   for (int kind = 0; kind < nnue::kPositionKinds; ++kind) {
     model.head[kind] = static_cast<std::uint8_t>(kind * 7 % nnue::kOutputBuckets);
   }
   model.clip();
   // Round to what the file can hold, so that the engine has no excuse to differ.
-  for (std::size_t i = 0; i < nnue_tools::Model::kSize; ++i) {
-    const float scale = i < nnue_tools::Model::kOutputAt       ? nnue::kQA
-                        : i < nnue_tools::Model::kOutputBiasAt ? nnue::kQB
-                                                               : nnue::kQA * nnue::kQB;
+  for (std::size_t i = 0; i < nnue_tools::Model::kHiddenBiasAt; ++i) {
+    const float scale = i < nnue_tools::Model::kHiddenAt ? nnue::kQA : nnue::kQH;
     model.values[i] = std::round(model.values[i] * scale) / scale;
   }
   return model;
@@ -199,8 +207,16 @@ void test_gradients() {
     checked.push_back(static_cast<std::size_t>(features.index[0][3]) * nnue::kAccDim + i);
     checked.push_back(static_cast<std::size_t>(features.index[1][7]) * nnue::kAccDim + i);
     checked.push_back(Model::kBiasAt + i);
-    checked.push_back(Model::outputAt(model.head[features.kind], 0) + i);
-    checked.push_back(Model::outputAt(model.head[features.kind], 1) + i);
+    for (int j = 0; j < nnue::kHidden; j += 5) {
+      if (i < Model::kHalf) {
+        checked.push_back(Model::hiddenAt(model.head[features.kind], j) + i);
+        checked.push_back(Model::hiddenAt(model.head[features.kind], j) + Model::kHalf + i);
+      }
+    }
+  }
+  for (int j = 0; j < nnue::kHidden; ++j) {
+    checked.push_back(Model::kHiddenBiasAt + model.head[features.kind] * nnue::kHidden + j);
+    checked.push_back(Model::kOutputAt + model.head[features.kind] * nnue::kHidden + j);
   }
   const float centre = nnue_tools::forward(model, features, acc);
   int mismatches = 0;
@@ -249,17 +265,27 @@ void test_column_passes() {
     pairs.push_back(static_cast<std::uint32_t>(p * 2));
   }
   std::vector<float> slope(n);
+  std::vector<nnue_tools::Hidden> states(n);
   nnue_tools::Model expected;
   std::fill(expected.values.begin(), expected.values.end(), 0.0f);
   std::vector<float> outputs(n);
   for (std::size_t p = 0; p < n; ++p) {
-    nnue_tools::Hidden acc;
-    outputs[p] = nnue_tools::forward(model, features[p], acc);
+    outputs[p] = nnue_tools::forward(model, features[p], states[p]);
     slope[p] = 0.25f + 0.1f * static_cast<float>(p);
-    nnue_tools::backward(model, features[p], acc, slope[p], expected);
+    nnue_tools::backward(model, features[p], states[p], slope[p], expected);
   }
-  const int splits[] = {0, 8, 64, nnue::kAccDim / 2, nnue::kAccDim - 8, nnue::kAccDim};
-  std::vector<float> sums(n, 0.0f);
+  constexpr int kHalf = nnue_tools::Model::kHalf;
+  const int splits[] = {0, 16, 64, kHalf / 2, kHalf - 16, kHalf};
+  std::vector<float> sums(n * nnue::kHidden, 0.0f);
+  // d(loss)/d(z) for each hidden unit, as the trainer works it out.
+  std::vector<float> unit_slopes(n * nnue::kHidden);
+  for (std::size_t p = 0; p < n; ++p) {
+    for (int j = 0; j < nnue::kHidden; ++j) {
+      const float z = states[p].z[j];
+      unit_slopes[p * nnue::kHidden + j] =
+          nnue_tools::hiddenActive(z) ? slope[p] * model.output(model.head[features[p].kind], j) : 0.0f;
+    }
+  }
   nnue_tools::Model gradient;
   std::fill(gradient.values.begin(), gradient.values.end(), 0.0f);
   std::vector<float> hidden(2 * n * nnue::kAccDim);
@@ -267,15 +293,18 @@ void test_column_passes() {
     nnue_tools::forwardColumns(model, features.data(), pairs.data(), pairs.size(), splits[s],
                                splits[s + 1], sums.data(), hidden.data());
     nnue_tools::backwardColumns(model, features.data(), pairs.data(), pairs.size(),
-                                splits[s], splits[s + 1], slope.data(), hidden.data(), gradient);
+                                splits[s], splits[s + 1], unit_slopes.data(), hidden.data(), gradient);
   }
   for (std::size_t p = 0; p < n; ++p) {
-    const float out = sums[p] + model.outputBias(model.head[features[p].kind]);
-    CHECK(std::abs(out - outputs[p]) < 1e-3f * (1.0f + std::abs(outputs[p])));
-    gradient.outputBias(model.head[features[p].kind]) += slope[p];
+    for (int j = 0; j < nnue::kHidden; ++j) {
+      const float z = sums[p * nnue::kHidden + j] +
+                      model.hiddenBias(model.head[features[p].kind], j);
+      CHECK(std::abs(z - states[p].z[j]) < 1e-3f * (1.0f + std::abs(z)));
+    }
   }
+  // The trainer adds the hidden biases, output weights and output biases itself.
   float worst = 0.0f;
-  for (std::size_t i = 0; i < nnue_tools::Model::kSize; ++i) {
+  for (std::size_t i = 0; i < nnue_tools::Model::kHiddenBiasAt; ++i) {
     worst = std::max(worst, std::abs(gradient.values[i] - expected.values[i]) /
                                 (1.0f + std::abs(expected.values[i])));
   }

@@ -8,17 +8,18 @@
 //
 //   each side's view:  acc = bias + sum of the weights of every piece present,
 //                      chosen by where that side's king stands (its king zone)
-//   hidden value:      h = clamp(acc, 0, 1)^2
-//   score:             kScoreScale * (out_bias[b] + own h . out[b][0]
-//                                                 + opponent h . out[b][1])
+//   activation:        a[i] = clamp(acc[i], 0, 1) * clamp(acc[i + kAccDim / 2], 0, 1)
+//                      for i < kAccDim / 2: the own side's, then the opponent's
+//   hidden layer:      h[j] = clamp(hidden_bias[b][j] + a . hidden[b][j], 0, 1)
+//   score:             kScoreScale * (out_bias[b] + h . out[b])
 //
 // "Own" is the side to move, and b is the output head, chosen as Stockfish chooses
 // its layer stack: from the stage of the game, which sides have a queen, where the
 // pawns are and whether either side has two or more pieces. That makes 192 kinds
 // of position, and a table in the network file maps each to one of the heads, so
 // that rare kinds share the head of a similar common one. In the file, feature
-// weights and biases are multiplied by kQA, output weights by kQB and output biases
-// by kQA * kQB.
+// weights and biases are multiplied by kQA and hidden weights by kQH; the rest are
+// floats.
 namespace aurora::nnue {
 
 constexpr int kPieceFeatures = 12 * 64;
@@ -33,27 +34,32 @@ constexpr int kOutputBuckets = 32;
 constexpr int kAccDim = AURORA_NNUE_ACC_DIM;
 static_assert(kAccDim > 0 && kAccDim % 256 == 0);
 
+constexpr int kHidden = 16;  // Units in the hidden layer of each head.
+
 constexpr int kQA = 255;
-constexpr int kQB = 64;
+constexpr int kQH = 512;
 constexpr int kScoreScale = 400;
 
 // Limits that keep the 16 and 32-bit inference sums from overflowing. The trainer
 // clips its weights to them, and load() refuses networks that break them.
 constexpr int kMaxFeatureWeight = 32767 / 33;  // 32 pieces and the bias
-constexpr int kMaxOutputWeight = 32767 / kQA;
+// Hidden weights are stored as int16; the engine works with them as floats.
+constexpr int kMaxHiddenWeight = 32767;
 
-// File layout: header, feature weights [kFeatureDim][kAccDim], feature bias
-// [kAccDim] and output weights [kOutputBuckets][2][kAccDim], all int16, then the
-// int32 output biases [kOutputBuckets] and the uint8 head of each kind of
-// position [kPositionKinds].
+// File layout: header; int16 feature weights [kFeatureDim][kAccDim], feature bias
+// [kAccDim] and hidden weights [kOutputBuckets][kHidden][kAccDim]; float hidden
+// biases [kOutputBuckets][kHidden], output weights [kOutputBuckets][kHidden] and
+// output biases [kOutputBuckets]; and the uint8 head of each kind of position
+// [kPositionKinds].
 struct NnueHeader {
   char magic[8] = {'A', 'U', 'R', 'N', 'N', 'U', 'E', '\0'};
-  std::uint32_t version = 5;
+  std::uint32_t version = 6;
   std::uint32_t feature_dim = kFeatureDim;
   std::uint32_t acc_dim = kAccDim;
   std::uint32_t output_buckets = kOutputBuckets;
+  std::uint32_t hidden = kHidden;
   std::int32_t qa = kQA;
-  std::int32_t qb = kQB;
+  std::int32_t qh = kQH;
   std::int32_t score_scale = kScoreScale;
 };
 

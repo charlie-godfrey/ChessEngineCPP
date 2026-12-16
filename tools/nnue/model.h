@@ -17,13 +17,18 @@ namespace aurora::nnue_tools {
 
 // The network in floating point, as it is trained. Also used for its gradients.
 struct Model {
+  static constexpr int kBuckets = nnue::kOutputBuckets;
+  static constexpr int kHalf = nnue::kAccDim / 2;
+  static constexpr int kInputs = 2 * kHalf;  // Into the hidden layer: kHalf a side.
   static constexpr std::size_t kFeatureWeights =
       static_cast<std::size_t>(nnue::kFeatureDim) * nnue::kAccDim;
   static constexpr std::size_t kBiasAt = kFeatureWeights;
-  static constexpr std::size_t kOutputAt = kBiasAt + nnue::kAccDim;
-  static constexpr std::size_t kOutputBiasAt =
-      kOutputAt + static_cast<std::size_t>(nnue::kOutputBuckets) * 2 * nnue::kAccDim;
-  static constexpr std::size_t kSize = kOutputBiasAt + nnue::kOutputBuckets;
+  static constexpr std::size_t kHiddenAt = kBiasAt + nnue::kAccDim;
+  static constexpr std::size_t kHiddenBiasAt =
+      kHiddenAt + static_cast<std::size_t>(kBuckets) * nnue::kHidden * kInputs;
+  static constexpr std::size_t kOutputAt = kHiddenBiasAt + kBuckets * nnue::kHidden;
+  static constexpr std::size_t kOutputBiasAt = kOutputAt + kBuckets * nnue::kHidden;
+  static constexpr std::size_t kSize = kOutputBiasAt + kBuckets;
 
   std::vector<float> values = std::vector<float>(kSize, 0.0f);
   std::array<std::uint8_t, nnue::kPositionKinds> head{};  // Output head of each kind.
@@ -36,32 +41,42 @@ struct Model {
   }
   float* bias() { return values.data() + kBiasAt; }
   const float* bias() const { return values.data() + kBiasAt; }
-  static constexpr std::size_t outputAt(int bucket, int side) {
-    return kOutputAt + (static_cast<std::size_t>(bucket) * 2 + side) * nnue::kAccDim;
+  // Weights from both sides' activations, own side's kHalf first, into hidden unit j.
+  static constexpr std::size_t hiddenAt(int bucket, int j) {
+    return kHiddenAt + (static_cast<std::size_t>(bucket) * nnue::kHidden + j) * kInputs;
   }
-  float* output(int bucket, int side) { return values.data() + outputAt(bucket, side); }
-  const float* output(int bucket, int side) const { return values.data() + outputAt(bucket, side); }
+  float* hidden(int bucket, int j) { return values.data() + hiddenAt(bucket, j); }
+  const float* hidden(int bucket, int j) const { return values.data() + hiddenAt(bucket, j); }
+  float& hiddenBias(int bucket, int j) { return values[kHiddenBiasAt + bucket * nnue::kHidden + j]; }
+  float hiddenBias(int bucket, int j) const {
+    return values[kHiddenBiasAt + bucket * nnue::kHidden + j];
+  }
+  float& output(int bucket, int j) { return values[kOutputAt + bucket * nnue::kHidden + j]; }
+  float output(int bucket, int j) const { return values[kOutputAt + bucket * nnue::kHidden + j]; }
   float& outputBias(int bucket) { return values[kOutputBiasAt + bucket]; }
   float outputBias(int bucket) const { return values[kOutputBiasAt + bucket]; }
 
   void randomise(std::uint32_t seed) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> feature_weight(0.0f, 1.0f / std::sqrt(768.0f));
-    std::normal_distribution<float> output_weight(0.0f, 1.0f / std::sqrt(2.0f * nnue::kAccDim));
+    std::normal_distribution<float> hidden_weight(0.0f, 1.0f / std::sqrt(static_cast<float>(kInputs)));
+    std::normal_distribution<float> output_weight(0.0f, 1.0f / std::sqrt(static_cast<float>(nnue::kHidden)));
     std::fill(values.begin(), values.end(), 0.0f);
     for (std::size_t i = 0; i < kFeatureWeights; ++i) values[i] = feature_weight(rng);
+    for (std::size_t i = kHiddenAt; i < kHiddenBiasAt; ++i) values[i] = hidden_weight(rng);
+    for (std::size_t i = kHiddenBiasAt; i < kOutputAt; ++i) values[i] = 0.5f;  // Start active.
     for (std::size_t i = kOutputAt; i < kOutputBiasAt; ++i) values[i] = output_weight(rng);
   }
 
   // Keeps weights [begin, end) inside the range their fixed-point version can hold.
   void clip(std::size_t begin = 0, std::size_t end = kSize) {
     constexpr float kFeatureLimit = static_cast<float>(nnue::kMaxFeatureWeight) / nnue::kQA;
-    constexpr float kOutputLimit = static_cast<float>(nnue::kMaxOutputWeight) / nnue::kQB;
-    for (std::size_t i = begin; i < std::min(end, kOutputAt); ++i) {
+    constexpr float kHiddenLimit = static_cast<float>(nnue::kMaxHiddenWeight) / nnue::kQH;
+    for (std::size_t i = begin; i < std::min(end, kHiddenAt); ++i) {
       values[i] = std::clamp(values[i], -kFeatureLimit, kFeatureLimit);
     }
-    for (std::size_t i = std::max(begin, kOutputAt); i < std::min(end, kOutputBiasAt); ++i) {
-      values[i] = std::clamp(values[i], -kOutputLimit, kOutputLimit);
+    for (std::size_t i = std::max(begin, kHiddenAt); i < std::min(end, kHiddenBiasAt); ++i) {
+      values[i] = std::clamp(values[i], -kHiddenLimit, kHiddenLimit);
     }
   }
 };
@@ -97,140 +112,194 @@ inline std::array<std::uint8_t, nnue::kPositionKinds> chooseHeads(
   return head;
 }
 
-using Hidden = std::array<std::array<float, nnue::kAccDim>, 2>;
+inline float clamped(float x) { return std::min(1.0f, std::max(0.0f, x)); }
+inline float clampSlope(float x) { return x > 0.0f && x < 1.0f ? 1.0f : 0.0f; }
+inline bool hiddenActive(float z) { return z > 0.0f && z < 1.0f; }
+constexpr int kHalf = Model::kHalf;
 
-// Returns the raw output (1.0 is kScoreScale centipawns) for the side to move and
-// leaves the accumulators, before activation, in `acc`.
-inline float forward(const Model& model, const Features& features, Hidden& acc) {
+// What forward() leaves for backward().
+struct Hidden {
+  std::array<std::array<float, nnue::kAccDim>, 2> acc;  // [own, opponent], before activation
+  std::array<float, nnue::kHidden> z;                   // Hidden units, before clamping
+};
+
+// Returns the raw output (1.0 is kScoreScale centipawns) for the side to move.
+inline float forward(const Model& model, const Features& features, Hidden& state) {
   const int bucket = model.head[features.kind];
-  float out = model.outputBias(bucket);
-  for (int view = 0; view < 2; ++view) {
-    float* values = acc[view].data();
+  std::array<float, Model::kInputs> a;
+  for (int side = 0; side < 2; ++side) {
+    float* values = state.acc[side].data();
     std::copy_n(model.bias(), nnue::kAccDim, values);
     for (int n = 0; n < features.count; ++n) {
-      const float* weights = model.feature(features.index[view][n]);
+      const float* weights = model.feature(features.index[side][n]);
       for (int i = 0; i < nnue::kAccDim; ++i) values[i] += weights[i];
     }
-    const float* weights = model.output(bucket, view);
-    float sum = 0.0f;
-    for (int i = 0; i < nnue::kAccDim; ++i) {
-      const float h = std::min(1.0f, std::max(0.0f, values[i]));
-      sum += h * h * weights[i];
+    for (int i = 0; i < kHalf; ++i) {
+      a[side * kHalf + i] = clamped(values[i]) * clamped(values[i + kHalf]);
     }
-    out += sum;
+  }
+  float out = model.outputBias(bucket);
+  for (int j = 0; j < nnue::kHidden; ++j) {
+    const float* weights = model.hidden(bucket, j);
+    float z = model.hiddenBias(bucket, j);
+    for (int i = 0; i < Model::kInputs; ++i) z += a[i] * weights[i];
+    state.z[j] = z;
+    out += clamped(z) * model.output(bucket, j);
   }
   return out;
 }
 
-// Adds d(out) * output_gradient for every weight to `gradient`. `acc` must come
+// Adds d(out) * output_gradient for every weight to `gradient`. `state` must come
 // from forward() on the same features.
-inline void backward(const Model& model, const Features& features, const Hidden& acc,
+inline void backward(const Model& model, const Features& features, const Hidden& state,
                      float output_gradient, Model& gradient) {
   const int bucket = model.head[features.kind];
   gradient.outputBias(bucket) += output_gradient;
-  for (int view = 0; view < 2; ++view) {
-    const float* values = acc[view].data();
-    const float* weights = model.output(bucket, view);
-    float* weight_gradient = gradient.output(bucket, view);
+  std::array<float, nnue::kHidden> gz;
+  for (int j = 0; j < nnue::kHidden; ++j) {
+    gradient.output(bucket, j) += output_gradient * clamped(state.z[j]);
+    gz[j] = hiddenActive(state.z[j]) ? output_gradient * model.output(bucket, j) : 0.0f;
+    gradient.hiddenBias(bucket, j) += gz[j];
+  }
+  for (int side = 0; side < 2; ++side) {
+    const float* values = state.acc[side].data();
+    std::array<float, kHalf> da{};
+    for (int j = 0; j < nnue::kHidden; ++j) {
+      if (gz[j] == 0.0f) continue;
+      const float* weights = model.hidden(bucket, j) + side * kHalf;
+      float* weight_gradient = gradient.hidden(bucket, j) + side * kHalf;
+      for (int i = 0; i < kHalf; ++i) {
+        weight_gradient[i] += gz[j] * clamped(values[i]) * clamped(values[i + kHalf]);
+        da[i] += gz[j] * weights[i];
+      }
+    }
     std::array<float, nnue::kAccDim> d;
-    for (int i = 0; i < nnue::kAccDim; ++i) {
-      const float h = std::min(1.0f, std::max(0.0f, values[i]));
-      weight_gradient[i] += output_gradient * h * h;
-      // The slope of clamp(x, 0, 1)^2 is 2x inside the range and 0 outside it.
-      d[i] = values[i] < 1.0f ? output_gradient * weights[i] * 2.0f * h : 0.0f;
+    for (int i = 0; i < kHalf; ++i) {
+      d[i] = da[i] * clampSlope(values[i]) * clamped(values[i + kHalf]);
+      d[i + kHalf] = da[i] * clamped(values[i]) * clampSlope(values[i + kHalf]);
     }
     float* bias_gradient = gradient.bias();
     for (int i = 0; i < nnue::kAccDim; ++i) bias_gradient[i] += d[i];
     for (int n = 0; n < features.count; ++n) {
-      float* feature_gradient = gradient.feature(features.index[view][n]);
+      float* feature_gradient = gradient.feature(features.index[side][n]);
       for (int i = 0; i < nnue::kAccDim; ++i) feature_gradient[i] += d[i];
     }
   }
 }
 
 // The trainer splits a batch's work by accumulator column rather than by position:
-// each thread owns columns [first, last) of every weight row, so threads never write
-// to the same weights and need no gradient copies of their own. `pairs` lists
-// position * 2 + side, ideally grouped by king zone so that the rows in use stay in
-// the cache.
+// each thread owns columns [first, last) of the first half of every weight row and
+// their partners kHalf further on, so threads never write to the same weights and
+// need no gradient copies of their own. `pairs` lists position * 2 + side, ideally
+// grouped by king zone so that the rows in use stay in the cache.
 
-// Adds each pair's share of the output, from columns [first, last), to out[position],
-// and keeps the accumulators, before activation, in row position * 2 + side of
-// `hidden` (kAccDim floats a row) for backwardColumns().
+// Adds each pair's share of the hidden units, from columns [first, last) and their
+// partners, to out[position * kHidden + j], and keeps the accumulators, before
+// activation, in row position * 2 + side of `hidden` (kAccDim floats a row) for
+// backwardColumns().
 inline void forwardColumns(const Model& model, const Features* features,
                            const std::uint32_t* pairs, std::size_t count, int first, int last,
                            float* out, float* hidden) {
   const int width = last - first;
-  for (std::size_t k = 0; k < count; ++k) {
-    const Features& f = features[pairs[k] >> 1];
-    const int side = static_cast<int>(pairs[k] & 1);
-    float* values = hidden + static_cast<std::size_t>(pairs[k]) * nnue::kAccDim + first;
-    std::copy_n(model.bias() + first, width, values);
-    for (int n = 0; n < f.count; ++n) {
-      const float* weights = model.feature(f.index[side][n]) + first;
-      for (int i = 0; i < width; ++i) values[i] += weights[i];
-    }
-    const float* weights = model.output(model.head[f.kind], side) + first;
-    float sum = 0.0f;
-    for (int i = 0; i < width; ++i) {
-      const float h = std::min(1.0f, std::max(0.0f, values[i]));
-      sum += h * h * weights[i];
-    }
-    out[pairs[k] >> 1] += sum;
-  }
-}
-
-// Adds to `gradient`, in columns [first, last) only, what backward() would for each
-// pair, given each position's d(loss)/d(output) in output_gradient. The output
-// biases are left to the caller.
-inline void backwardColumns(const Model& model, const Features* features,
-                            const std::uint32_t* pairs, std::size_t count, int first,
-                            int last, const float* output_gradient, const float* hidden,
-                            Model& gradient) {
-  alignas(64) std::array<float, nnue::kAccDim> d;
-  const int width = last - first;
-  float* bias_gradient = gradient.bias() + first;
+  alignas(64) std::array<float, kHalf> a;
   for (std::size_t k = 0; k < count; ++k) {
     const std::uint32_t position = pairs[k] >> 1;
     const Features& f = features[position];
     const int side = static_cast<int>(pairs[k] & 1);
-    const float g = output_gradient[position];
-    const float* values = hidden + static_cast<std::size_t>(pairs[k]) * nnue::kAccDim + first;
-    const int bucket = model.head[f.kind];
-    const float* weights = model.output(bucket, side) + first;
-    float* weight_gradient = gradient.output(bucket, side) + first;
-    for (int i = 0; i < width; ++i) {
-      const float h = std::min(1.0f, std::max(0.0f, values[i]));
-      weight_gradient[i] += g * h * h;
-      d[i] = values[i] < 1.0f ? g * weights[i] * 2.0f * h : 0.0f;
-      bias_gradient[i] += d[i];
+    float* row = hidden + static_cast<std::size_t>(pairs[k]) * nnue::kAccDim;
+    for (int part = 0; part < 2; ++part) {
+      const int offset = first + part * kHalf;
+      float* values = row + offset;
+      std::copy_n(model.bias() + offset, width, values);
+      for (int n = 0; n < f.count; ++n) {
+        const float* weights = model.feature(f.index[side][n]) + offset;
+        for (int i = 0; i < width; ++i) values[i] += weights[i];
+      }
     }
-    for (int n = 0; n < f.count; ++n) {
-      float* feature_gradient = gradient.feature(f.index[side][n]) + first;
-      for (int i = 0; i < width; ++i) feature_gradient[i] += d[i];
+    for (int i = 0; i < width; ++i) {
+      a[i] = clamped(row[first + i]) * clamped(row[first + kHalf + i]);
+    }
+    const int bucket = model.head[f.kind];
+    float* z = out + static_cast<std::size_t>(position) * nnue::kHidden;
+    for (int j = 0; j < nnue::kHidden; ++j) {
+      const float* weights = model.hidden(bucket, j) + side * kHalf + first;
+      float sum = 0.0f;
+      for (int i = 0; i < width; ++i) sum += a[i] * weights[i];
+      z[j] += sum;
+    }
+  }
+}
+
+// Adds to `gradient`, in columns [first, last) and their partners only, what
+// backward() would for each pair, given d(loss)/d(z) for each position's hidden
+// units in hidden_gradient (zero for a unit that is clamped), plus `sparsity` times
+// the gradient of the sum of the pair's activations, which keeps most of them at
+// zero so that the engine can skip them. Hidden and output biases and output
+// weights are left to the caller.
+inline void backwardColumns(const Model& model, const Features* features,
+                            const std::uint32_t* pairs, std::size_t count, int first,
+                            int last, const float* hidden_gradient, const float* hidden,
+                            Model& gradient, float sparsity = 0.0f) {
+  alignas(64) std::array<float, kHalf> low, high, da;
+  alignas(64) std::array<float, nnue::kAccDim> d;
+  const int width = last - first;
+  for (std::size_t k = 0; k < count; ++k) {
+    const std::uint32_t position = pairs[k] >> 1;
+    const Features& f = features[position];
+    const int side = static_cast<int>(pairs[k] & 1);
+    const float* gz = hidden_gradient + static_cast<std::size_t>(position) * nnue::kHidden;
+    const float* row = hidden + static_cast<std::size_t>(pairs[k]) * nnue::kAccDim;
+    const int bucket = model.head[f.kind];
+    for (int i = 0; i < width; ++i) {
+      low[i] = clamped(row[first + i]);
+      high[i] = clamped(row[first + kHalf + i]);
+      da[i] = sparsity;
+    }
+    bool any = sparsity != 0.0f;
+    for (int j = 0; j < nnue::kHidden; ++j) {
+      if (gz[j] == 0.0f) continue;
+      any = true;
+      const float g = gz[j];
+      const float* weights = model.hidden(bucket, j) + side * kHalf + first;
+      float* weight_gradient = gradient.hidden(bucket, j) + side * kHalf + first;
+      for (int i = 0; i < width; ++i) {
+        weight_gradient[i] += g * low[i] * high[i];
+        da[i] += g * weights[i];
+      }
+    }
+    if (!any) continue;
+    for (int i = 0; i < width; ++i) {
+      d[i] = da[i] * clampSlope(row[first + i]) * high[i];
+      d[kHalf + i] = da[i] * low[i] * clampSlope(row[first + kHalf + i]);
+    }
+    for (int part = 0; part < 2; ++part) {
+      const int offset = first + part * kHalf;
+      const float* slope = d.data() + part * kHalf;
+      float* bias_gradient = gradient.bias() + offset;
+      for (int i = 0; i < width; ++i) bias_gradient[i] += slope[i];
+      for (int n = 0; n < f.count; ++n) {
+        float* feature_gradient = gradient.feature(f.index[side][n]) + offset;
+        for (int i = 0; i < width; ++i) feature_gradient[i] += slope[i];
+      }
     }
   }
 }
 
 // Converts to fixed point and writes the file the engine loads.
 inline bool saveNetwork(const Model& model, const std::string& path) {
-  std::vector<std::int16_t> weights(Model::kOutputBiasAt);
+  std::vector<std::int16_t> weights(Model::kHiddenBiasAt);
   for (std::size_t i = 0; i < weights.size(); ++i) {
-    const int scale = i < Model::kOutputAt ? nnue::kQA : nnue::kQB;
+    const int scale = i < Model::kHiddenAt ? nnue::kQA : nnue::kQH;
     weights[i] = static_cast<std::int16_t>(std::lround(model.values[i] * scale));
   }
-  std::array<std::int32_t, nnue::kOutputBuckets> output_bias;
-  for (int b = 0; b < nnue::kOutputBuckets; ++b) {
-    output_bias[b] =
-        static_cast<std::int32_t>(std::lround(model.outputBias(b) * nnue::kQA * nnue::kQB));
-  }
   const nnue::NnueHeader header;
-
   std::ofstream out(path, std::ios::binary);
   out.write(reinterpret_cast<const char*>(&header), sizeof(header));
   out.write(reinterpret_cast<const char*>(weights.data()),
             static_cast<std::streamsize>(weights.size() * sizeof(weights[0])));
-  out.write(reinterpret_cast<const char*>(output_bias.data()), sizeof(output_bias));
+  // Hidden biases, output weights and output biases, already in file order.
+  out.write(reinterpret_cast<const char*>(model.values.data() + Model::kHiddenBiasAt),
+            static_cast<std::streamsize>((Model::kSize - Model::kHiddenBiasAt) * sizeof(float)));
   out.write(reinterpret_cast<const char*>(model.head.data()), sizeof(model.head));
   out.close();
   return static_cast<bool>(out);

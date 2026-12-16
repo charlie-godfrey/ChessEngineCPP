@@ -37,6 +37,7 @@ struct Options {
   float final_lr = 1e-5f;
   int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
   std::uint32_t seed = 1;
+  float sparsity = 0.0f;  // Cost of each non-zero activation.
 };
 
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
@@ -164,6 +165,7 @@ bool parse(int argc, char** argv, Options& options) {
     else if (arg == "--final-lr") options.final_lr = static_cast<float>(std::atof(value));
     else if (arg == "--threads") options.threads = std::atoi(value);
     else if (arg == "--seed") options.seed = static_cast<std::uint32_t>(std::atoi(value));
+    else if (arg == "--sparsity") options.sparsity = static_cast<float>(std::atof(value));
     else return false;
   }
   return !options.data.empty() && options.batch >= 1 && options.batch <= kChunk &&
@@ -177,7 +179,7 @@ int main(int argc, char** argv) {
   if (!parse(argc, argv, options)) {
     std::cerr << "Usage: nnue_train --data <records> [--out aurora.nnue] [--positions 2e9]\n"
                  "                  [--batch 16384] [--lr 1e-3] [--final-lr 1e-5]\n"
-                 "                  [--held-out 1000000] [--threads N] [--seed N]\n";
+                 "                  [--held-out 1000000] [--threads N] [--seed N] [--sparsity 0]\n";
     return 1;
   }
 
@@ -230,8 +232,13 @@ int main(int argc, char** argv) {
   const int threads = options.threads;
   std::vector<Features> features(options.batch);
   std::vector<std::uint32_t> pairs(2 * options.batch);  // position * 2 + side, by king zone
-  std::vector<std::vector<float>> partial(threads, std::vector<float>(options.batch));
-  std::vector<float> output_gradient(options.batch);
+  // Each thread's share of every position's hidden units, before the biases.
+  std::vector<std::vector<float>> partial(threads,
+                                          std::vector<float>(options.batch * nnue::kHidden));
+  std::vector<float> hidden_gradient(options.batch * nnue::kHidden);
+  // Each thread's gradients for the hidden biases, output weights and output biases.
+  constexpr std::size_t kSmall = Model::kSize - Model::kHiddenBiasAt;
+  std::vector<std::vector<float>> small_gradients(threads, std::vector<float>(kSmall));
   std::vector<float> hidden(2 * options.batch * nnue::kAccDim);
   std::vector<double> losses(options.threads, 0.0);  // For the current batch.
   double loss_sum = 0.0;                             // Since the last report.
@@ -310,11 +317,12 @@ int main(int argc, char** argv) {
       }
     }
   };
-  // The output biases' gradients, which every column shares.
+  // The gradients that every column shares.
   const auto output_bias_gradients = [&]() noexcept {
-    for (int b = 0; b < nnue::kOutputBuckets; ++b) gradient.outputBias(b) = 0.0f;
-    for (std::size_t p = 0; p < options.batch; ++p) {
-      gradient.outputBias(model.head[features[p].kind]) += output_gradient[p];
+    float* total = gradient.values.data() + Model::kHiddenBiasAt;
+    std::fill_n(total, kSmall, 0.0f);
+    for (const std::vector<float>& mine : small_gradients) {
+      for (std::size_t i = 0; i < kSmall; ++i) total[i] += mine[i];
     }
   };
   std::barrier features_ready(threads, group_pairs);
@@ -324,22 +332,27 @@ int main(int argc, char** argv) {
   std::barrier batch_done(threads, after_batch);
 
   parallel(threads, Model::kSize, [&](int t, std::size_t begin, std::size_t end) {
-    // This thread's columns, in whole cache lines.
-    const int first = nnue::kAccDim / 16 * t / threads * 16;
-    const int last = nnue::kAccDim / 16 * (t + 1) / threads * 16;
+    // This thread's columns of each half of the accumulator, in whole cache lines.
+    const int first = Model::kHalf / 16 * t / threads * 16;
+    const int last = Model::kHalf / 16 * (t + 1) / threads * 16;
     const std::size_t mine = options.batch * t / threads;
     const std::size_t mine_end = options.batch * (t + 1) / threads;
     std::vector<float>& out = partial[t];
     for (std::size_t n = 0; n < batches; ++n) {
       for (std::size_t p = mine; p < mine_end; ++p) features[p] = featuresOf(chunk[at + p]);
       std::fill(out.begin(), out.end(), 0.0f);
-      for (int f = 0; f < nnue::kFeatureDim; ++f) {
-        std::fill_n(gradient.feature(f) + first, last - first, 0.0f);
+      for (int part = 0; part < 2; ++part) {
+        const int offset = first + part * Model::kHalf;
+        for (int f = 0; f < nnue::kFeatureDim; ++f) {
+          std::fill_n(gradient.feature(f) + offset, last - first, 0.0f);
+        }
+        std::fill_n(gradient.bias() + offset, last - first, 0.0f);
       }
-      std::fill_n(gradient.bias() + first, last - first, 0.0f);
       for (int b = 0; b < nnue::kOutputBuckets; ++b) {
-        for (int side = 0; side < 2; ++side) {
-          std::fill_n(gradient.output(b, side) + first, last - first, 0.0f);
+        for (int j = 0; j < nnue::kHidden; ++j) {
+          for (int side = 0; side < 2; ++side) {
+            std::fill_n(gradient.hidden(b, j) + side * Model::kHalf + first, last - first, 0.0f);
+          }
         }
       }
       features_ready.arrive_and_wait();
@@ -349,19 +362,36 @@ int main(int argc, char** argv) {
       outputs_ready.arrive_and_wait();
 
       double loss = 0.0;
+      float* small = small_gradients[t].data();
+      std::fill_n(small, kSmall, 0.0f);
       for (std::size_t p = mine; p < mine_end; ++p) {
-        float sum = model.outputBias(model.head[features[p].kind]);
-        for (int other = 0; other < threads; ++other) sum += partial[other][p];
+        const int bucket = model.head[features[p].kind];
+        std::array<float, nnue::kHidden> z;
+        float sum = model.outputBias(bucket);
+        for (int j = 0; j < nnue::kHidden; ++j) {
+          z[j] = model.hiddenBias(bucket, j);
+          for (int other = 0; other < threads; ++other) z[j] += partial[other][p * nnue::kHidden + j];
+          sum += std::min(1.0f, std::max(0.0f, z[j])) * model.output(bucket, j);
+        }
         const float prediction = sigmoid(sum);
         const float error = prediction - targetOf(chunk[at + p]);
         loss += error * error;
-        output_gradient[p] = 2.0f * error * prediction * (1.0f - prediction);
+        const float g = 2.0f * error * prediction * (1.0f - prediction);
+        small[Model::kOutputBiasAt - Model::kHiddenBiasAt + bucket] += g;
+        for (int j = 0; j < nnue::kHidden; ++j) {
+          const float gz = hiddenActive(z[j]) ? g * model.output(bucket, j) : 0.0f;
+          hidden_gradient[p * nnue::kHidden + j] = gz;
+          small[bucket * nnue::kHidden + j] += gz;
+          small[Model::kOutputAt - Model::kHiddenBiasAt + bucket * nnue::kHidden + j] +=
+              g * std::min(1.0f, std::max(0.0f, z[j]));
+        }
       }
       losses[t] = loss;
       errors_ready.arrive_and_wait();
 
       backwardColumns(model, features.data(), pairs.data(), pairs.size(), first, last,
-                      output_gradient.data(), hidden.data(), gradient);
+                      hidden_gradient.data(), hidden.data(), gradient,
+                      options.sparsity);
       gradients_ready.arrive_and_wait();
 
       // Adam, with each thread updating its own slice of the weights.
