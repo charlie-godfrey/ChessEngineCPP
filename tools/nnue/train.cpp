@@ -39,6 +39,7 @@ struct Options {
   std::uint32_t seed = 1;
   float sparsity = 0.0f;  // Cost of each non-zero activation.
   std::string init;       // Version 5 or 6 network to start from (see Model::loadWarm).
+  std::string held_out_from;  // Another file whose start to hold out, instead of the data's.
 };
 
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
@@ -167,6 +168,7 @@ bool parse(int argc, char** argv, Options& options) {
     else if (arg == "--threads") options.threads = std::atoi(value);
     else if (arg == "--seed") options.seed = static_cast<std::uint32_t>(std::atoi(value));
     else if (arg == "--init") options.init = value;
+    else if (arg == "--held-out-from") options.held_out_from = value;
     else if (arg == "--sparsity") options.sparsity = static_cast<float>(std::atof(value));
     else return false;
   }
@@ -182,7 +184,8 @@ int main(int argc, char** argv) {
     std::cerr << "Usage: nnue_train --data <records> [--out aurora.nnue] [--positions 2e9]\n"
                  "                  [--batch 16384] [--lr 1e-3] [--final-lr 1e-5]\n"
                  "                  [--held-out 1000000] [--threads N] [--seed N] [--sparsity 0]\n"
-                 "                  [--init <version 5 or 6 network>]\n";
+                 "                  [--init <version 5 or 6 network>]\n"
+                 "                  [--held-out-from <records>]\n";
     return 1;
   }
 
@@ -193,12 +196,24 @@ int main(int argc, char** argv) {
     return 1;
   }
   // The file is shuffled, so its start is a fair sample. It is never trained on.
+  // With --held-out-from, the sample comes from the start of that file instead (which
+  // the data must then leave out) and all of the data is trained on.
   std::vector<Record> held_out(std::min(options.held_out, total / 10 + 1));
+  std::size_t skip = held_out.size();
+  if (!options.held_out_from.empty()) {
+    data.close();
+    data.open(options.held_out_from, std::ios::binary);
+    skip = 0;
+  }
   data.seekg(0);
   data.read(reinterpret_cast<char*>(held_out.data()),
             static_cast<std::streamsize>(held_out.size() * sizeof(Record)));
+  if (!data) {
+    std::cerr << "Cannot read the held-out positions\n";
+    return 1;
+  }
   data.close();
-  std::cout << total - held_out.size() << " training and " << held_out.size()
+  std::cout << total - skip << " training and " << held_out.size()
             << " held-out positions, " << options.threads << " threads" << std::endl;
 
   Model model;
@@ -261,7 +276,7 @@ int main(int argc, char** argv) {
   const std::size_t batches =
       std::max<std::size_t>(1, static_cast<std::size_t>(options.positions / options.batch));
   const std::size_t report_every = std::max<std::size_t>(1, batches / 40);
-  Reader reader(options.data, held_out.size());
+  Reader reader(options.data, skip);
   std::vector<Record> chunk = reader.chunk();
   std::size_t at = 0;
   std::size_t step = 0;
