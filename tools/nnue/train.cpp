@@ -38,6 +38,7 @@ struct Options {
   int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
   std::uint32_t seed = 1;
   float sparsity = 0.0f;  // Cost of each non-zero activation.
+  std::string init;       // Version 5 network whose accumulator to start from.
 };
 
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
@@ -165,6 +166,7 @@ bool parse(int argc, char** argv, Options& options) {
     else if (arg == "--final-lr") options.final_lr = static_cast<float>(std::atof(value));
     else if (arg == "--threads") options.threads = std::atoi(value);
     else if (arg == "--seed") options.seed = static_cast<std::uint32_t>(std::atoi(value));
+    else if (arg == "--init") options.init = value;
     else if (arg == "--sparsity") options.sparsity = static_cast<float>(std::atof(value));
     else return false;
   }
@@ -179,7 +181,8 @@ int main(int argc, char** argv) {
   if (!parse(argc, argv, options)) {
     std::cerr << "Usage: nnue_train --data <records> [--out aurora.nnue] [--positions 2e9]\n"
                  "                  [--batch 16384] [--lr 1e-3] [--final-lr 1e-5]\n"
-                 "                  [--held-out 1000000] [--threads N] [--seed N] [--sparsity 0]\n";
+                 "                  [--held-out 1000000] [--threads N] [--seed N] [--sparsity 0]\n"
+                 "                  [--init <version 5 network>]\n";
     return 1;
   }
 
@@ -200,6 +203,13 @@ int main(int argc, char** argv) {
 
   Model model;
   model.randomise(options.seed);
+  if (!options.init.empty()) {
+    if (!model.loadAccumulator(options.init)) {
+      std::cerr << "Cannot start from " << options.init << "\n";
+      return 1;
+    }
+    std::cout << "Accumulator from " << options.init << std::endl;
+  }
   {
     // The file is shuffled, so its first 20 million records show how common each
     // kind of position is. A head needs at least 0.2% of the positions.

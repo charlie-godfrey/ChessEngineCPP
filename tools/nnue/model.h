@@ -68,6 +68,36 @@ struct Model {
     for (std::size_t i = kOutputAt; i < kOutputBiasAt; ++i) values[i] = output_weight(rng);
   }
 
+  // Starts the accumulator from an earlier network's feature weights and biases:
+  // a version 5 file (no hidden layer) of the same width.
+  bool loadAccumulator(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    char magic[8];
+    std::uint32_t version = 0, feature_dim = 0, acc_dim = 0, buckets = 0;
+    std::int32_t qa = 0, qb = 0, scale = 0;
+    in.read(magic, 8);
+    in.read(reinterpret_cast<char*>(&version), 4);
+    in.read(reinterpret_cast<char*>(&feature_dim), 4);
+    in.read(reinterpret_cast<char*>(&acc_dim), 4);
+    in.read(reinterpret_cast<char*>(&buckets), 4);
+    in.read(reinterpret_cast<char*>(&qa), 4);
+    in.read(reinterpret_cast<char*>(&qb), 4);
+    in.read(reinterpret_cast<char*>(&scale), 4);
+    if (!in || std::string(magic, 7) != "AURNNUE" || version != 5 ||
+        feature_dim != static_cast<std::uint32_t>(nnue::kFeatureDim) ||
+        acc_dim != static_cast<std::uint32_t>(nnue::kAccDim) || qa != nnue::kQA) {
+      return false;
+    }
+    std::vector<std::int16_t> weights(kHiddenAt);
+    in.read(reinterpret_cast<char*>(weights.data()),
+            static_cast<std::streamsize>(weights.size() * sizeof(std::int16_t)));
+    if (!in) return false;
+    for (std::size_t i = 0; i < kHiddenAt; ++i) {
+      values[i] = static_cast<float>(weights[i]) / nnue::kQA;
+    }
+    return true;
+  }
+
   // Keeps weights [begin, end) inside the range their fixed-point version can hold.
   void clip(std::size_t begin = 0, std::size_t end = kSize) {
     constexpr float kFeatureLimit = static_cast<float>(nnue::kMaxFeatureWeight) / nnue::kQA;
