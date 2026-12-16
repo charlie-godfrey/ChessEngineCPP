@@ -26,8 +26,11 @@ struct Model {
   static constexpr std::size_t kHiddenAt = kBiasAt + nnue::kAccDim;
   static constexpr std::size_t kHiddenBiasAt =
       kHiddenAt + static_cast<std::size_t>(kBuckets) * nnue::kHidden * kInputs;
-  static constexpr std::size_t kOutputAt = kHiddenBiasAt + kBuckets * nnue::kHidden;
-  static constexpr std::size_t kOutputBiasAt = kOutputAt + kBuckets * nnue::kHidden;
+  static constexpr std::size_t kL2At = kHiddenBiasAt + kBuckets * nnue::kHidden;
+  static constexpr std::size_t kL2BiasAt =
+      kL2At + static_cast<std::size_t>(kBuckets) * nnue::kL2 * nnue::kL2Inputs;
+  static constexpr std::size_t kOutputAt = kL2BiasAt + kBuckets * nnue::kL2;
+  static constexpr std::size_t kOutputBiasAt = kOutputAt + kBuckets * nnue::kL2;
   static constexpr std::size_t kSize = kOutputBiasAt + kBuckets;
 
   std::vector<float> values = std::vector<float>(kSize, 0.0f);
@@ -51,8 +54,17 @@ struct Model {
   float hiddenBias(int bucket, int j) const {
     return values[kHiddenBiasAt + bucket * nnue::kHidden + j];
   }
-  float& output(int bucket, int j) { return values[kOutputAt + bucket * nnue::kHidden + j]; }
-  float output(int bucket, int j) const { return values[kOutputAt + bucket * nnue::kHidden + j]; }
+  // Second layer: the weights of unit k, and its bias.
+  float* l2(int bucket, int k) {
+    return values.data() + kL2At + (static_cast<std::size_t>(bucket) * nnue::kL2 + k) * nnue::kL2Inputs;
+  }
+  const float* l2(int bucket, int k) const {
+    return values.data() + kL2At + (static_cast<std::size_t>(bucket) * nnue::kL2 + k) * nnue::kL2Inputs;
+  }
+  float& l2Bias(int bucket, int k) { return values[kL2BiasAt + bucket * nnue::kL2 + k]; }
+  float l2Bias(int bucket, int k) const { return values[kL2BiasAt + bucket * nnue::kL2 + k]; }
+  float& output(int bucket, int k) { return values[kOutputAt + bucket * nnue::kL2 + k]; }
+  float output(int bucket, int k) const { return values[kOutputAt + bucket * nnue::kL2 + k]; }
   float& outputBias(int bucket) { return values[kOutputBiasAt + bucket]; }
   float outputBias(int bucket) const { return values[kOutputBiasAt + bucket]; }
 
@@ -60,41 +72,84 @@ struct Model {
     std::mt19937 rng(seed);
     std::normal_distribution<float> feature_weight(0.0f, 1.0f / std::sqrt(768.0f));
     std::normal_distribution<float> hidden_weight(0.0f, 1.0f / std::sqrt(static_cast<float>(kInputs)));
-    std::normal_distribution<float> output_weight(0.0f, 1.0f / std::sqrt(static_cast<float>(nnue::kHidden)));
+    std::normal_distribution<float> output_weight(0.0f, 1.0f / std::sqrt(static_cast<float>(nnue::kL2)));
     std::fill(values.begin(), values.end(), 0.0f);
     for (std::size_t i = 0; i < kFeatureWeights; ++i) values[i] = feature_weight(rng);
     for (std::size_t i = kHiddenAt; i < kHiddenBiasAt; ++i) values[i] = hidden_weight(rng);
-    for (std::size_t i = kHiddenBiasAt; i < kOutputAt; ++i) values[i] = 0.5f;  // Start active.
+    std::normal_distribution<float> l2_weight(0.0f, 1.0f / std::sqrt(static_cast<float>(nnue::kL2Inputs)));
+    for (std::size_t i = kHiddenBiasAt; i < kL2At; ++i) values[i] = 0.5f;  // Start active.
+    for (std::size_t i = kL2At; i < kL2BiasAt; ++i) values[i] = l2_weight(rng);
+    for (std::size_t i = kL2BiasAt; i < kOutputAt; ++i) values[i] = 0.5f;
     for (std::size_t i = kOutputAt; i < kOutputBiasAt; ++i) values[i] = output_weight(rng);
   }
 
-  // Starts the accumulator from an earlier network's feature weights and biases:
-  // a version 5 file (no hidden layer) of the same width.
-  bool loadAccumulator(const std::string& path) {
+  // Starts from an earlier network of the same width. From a version 5 file (no
+  // hidden layer), only the accumulator. From a version 6 file (one hidden layer
+  // of kHidden units) everything, with the new second layer set up so that the
+  // network computes exactly what the old one did: unit j < kHidden passes on
+  // clamp(z[j]) and has the old output weight, and the other units start with
+  // small random weights and no say in the output. Version 6 also brings its head
+  // table, which `heads` then holds. Weights that `randomise` set and the file
+  // does not have are kept.
+  bool loadWarm(const std::string& path, bool& heads) {
+    heads = false;
     std::ifstream in(path, std::ios::binary);
     char magic[8];
-    std::uint32_t version = 0, feature_dim = 0, acc_dim = 0, buckets = 0;
-    std::int32_t qa = 0, qb = 0, scale = 0;
+    std::uint32_t version = 0, feature_dim = 0, acc_dim = 0, buckets = 0, hidden = 0;
+    std::int32_t qa = 0, q2 = 0, scale = 0;
     in.read(magic, 8);
     in.read(reinterpret_cast<char*>(&version), 4);
     in.read(reinterpret_cast<char*>(&feature_dim), 4);
     in.read(reinterpret_cast<char*>(&acc_dim), 4);
     in.read(reinterpret_cast<char*>(&buckets), 4);
+    if (version == 6) in.read(reinterpret_cast<char*>(&hidden), 4);
     in.read(reinterpret_cast<char*>(&qa), 4);
-    in.read(reinterpret_cast<char*>(&qb), 4);
+    in.read(reinterpret_cast<char*>(&q2), 4);
     in.read(reinterpret_cast<char*>(&scale), 4);
-    if (!in || std::string(magic, 7) != "AURNNUE" || version != 5 ||
+    if (!in || std::string(magic, 7) != "AURNNUE" || (version != 5 && version != 6) ||
         feature_dim != static_cast<std::uint32_t>(nnue::kFeatureDim) ||
-        acc_dim != static_cast<std::uint32_t>(nnue::kAccDim) || qa != nnue::kQA) {
+        acc_dim != static_cast<std::uint32_t>(nnue::kAccDim) || qa != nnue::kQA ||
+        buckets != static_cast<std::uint32_t>(kBuckets) ||
+        (version == 6 && (hidden != static_cast<std::uint32_t>(nnue::kHidden) || q2 != nnue::kQH))) {
       return false;
     }
-    std::vector<std::int16_t> weights(kHiddenAt);
+    const std::size_t ints = version == 5 ? kHiddenAt : kHiddenBiasAt;
+    std::vector<std::int16_t> weights(ints);
     in.read(reinterpret_cast<char*>(weights.data()),
             static_cast<std::streamsize>(weights.size() * sizeof(std::int16_t)));
     if (!in) return false;
-    for (std::size_t i = 0; i < kHiddenAt; ++i) {
-      values[i] = static_cast<float>(weights[i]) / nnue::kQA;
+    for (std::size_t i = 0; i < ints; ++i) {
+      values[i] = static_cast<float>(weights[i]) / (i < kHiddenAt ? nnue::kQA : nnue::kQH);
     }
+    if (version == 5) return true;
+
+    std::vector<float> small(kBuckets * (2 * nnue::kHidden) + kBuckets);
+    in.read(reinterpret_cast<char*>(small.data()),
+            static_cast<std::streamsize>(small.size() * sizeof(float)));
+    in.read(reinterpret_cast<char*>(head.data()), sizeof(head));
+    if (!in) return false;
+    std::mt19937 rng(12345);
+    std::normal_distribution<float> small_weight(0.0f, 0.01f);
+    for (int b = 0; b < kBuckets; ++b) {
+      for (int j = 0; j < nnue::kHidden; ++j) {
+        hiddenBias(b, j) = small[b * nnue::kHidden + j];
+      }
+      for (int k = 0; k < nnue::kL2; ++k) {
+        float* w = l2(b, k);
+        if (k < nnue::kHidden) {
+          std::fill_n(w, nnue::kL2Inputs, 0.0f);
+          w[k] = 1.0f;
+          l2Bias(b, k) = 0.0f;
+          output(b, k) = small[kBuckets * nnue::kHidden + b * nnue::kHidden + k];
+        } else {
+          for (int i = 0; i < nnue::kL2Inputs; ++i) w[i] = small_weight(rng);
+          l2Bias(b, k) = 0.5f;
+          output(b, k) = 0.0f;
+        }
+      }
+      outputBias(b) = small[2 * kBuckets * nnue::kHidden + b];
+    }
+    heads = true;
     return true;
   }
 
@@ -147,10 +202,49 @@ inline float clampSlope(float x) { return x > 0.0f && x < 1.0f ? 1.0f : 0.0f; }
 inline bool hiddenActive(float z) { return z > 0.0f && z < 1.0f; }
 constexpr int kHalf = Model::kHalf;
 
+// The layers after the hidden one (nnue::tail): returns the output for the hidden
+// units z of a position with this head, leaving what tailBackward() needs in x and u.
+inline float tailForward(const Model& model, int bucket, const float* z, float* x, float* u) {
+  const float* values = model.values.data();
+  return nnue::tail(z, model.l2(bucket, 0), values + Model::kL2BiasAt + bucket * nnue::kL2,
+                    values + Model::kOutputAt + bucket * nnue::kL2, model.outputBias(bucket), x, u);
+}
+
+// Adds d(out) * output_gradient for the hidden biases and every later weight to
+// `small`, which is laid out like Model::values from Model::kHiddenBiasAt on, and
+// leaves d(out) * output_gradient for each hidden unit z[j] in gz (zero when z[j] is
+// clamped).
+inline void tailBackward(const Model& model, int bucket, const float* z, const float* x,
+                         const float* u, float output_gradient, float* small, float* gz) {
+  constexpr std::size_t kBase = Model::kHiddenBiasAt;
+  small[Model::kOutputBiasAt - kBase + bucket] += output_gradient;
+  std::array<float, nnue::kL2Inputs> gx{};
+  for (int k = 0; k < nnue::kL2; ++k) {
+    small[Model::kOutputAt - kBase + bucket * nnue::kL2 + k] += output_gradient * clamped(u[k]);
+    if (!hiddenActive(u[k])) continue;
+    const float gu = output_gradient * model.output(bucket, k);
+    small[Model::kL2BiasAt - kBase + bucket * nnue::kL2 + k] += gu;
+    const float* weights = model.l2(bucket, k);
+    float* weight_gradient =
+        small + (Model::kL2At - kBase) +
+        (static_cast<std::size_t>(bucket) * nnue::kL2 + k) * nnue::kL2Inputs;
+    for (int i = 0; i < nnue::kL2Inputs; ++i) {
+      weight_gradient[i] += gu * x[i];
+      gx[i] += gu * weights[i];
+    }
+  }
+  for (int j = 0; j < nnue::kHidden; ++j) {
+    gz[j] = hiddenActive(z[j]) ? gx[j] + 2.0f * x[j] * gx[nnue::kHidden + j] : 0.0f;
+    small[bucket * nnue::kHidden + j] += gz[j];  // The hidden bias.
+  }
+}
+
 // What forward() leaves for backward().
 struct Hidden {
   std::array<std::array<float, nnue::kAccDim>, 2> acc;  // [own, opponent], before activation
   std::array<float, nnue::kHidden> z;                   // Hidden units, before clamping
+  std::array<float, nnue::kL2Inputs> x;                 // Second layer's inputs
+  std::array<float, nnue::kL2> u;                       // Its units, before clamping
 };
 
 // Returns the raw output (1.0 is kScoreScale centipawns) for the side to move.
@@ -168,15 +262,13 @@ inline float forward(const Model& model, const Features& features, Hidden& state
       a[side * kHalf + i] = clamped(values[i]) * clamped(values[i + kHalf]);
     }
   }
-  float out = model.outputBias(bucket);
   for (int j = 0; j < nnue::kHidden; ++j) {
     const float* weights = model.hidden(bucket, j);
     float z = model.hiddenBias(bucket, j);
     for (int i = 0; i < Model::kInputs; ++i) z += a[i] * weights[i];
     state.z[j] = z;
-    out += clamped(z) * model.output(bucket, j);
   }
-  return out;
+  return tailForward(model, bucket, state.z.data(), state.x.data(), state.u.data());
 }
 
 // Adds d(out) * output_gradient for every weight to `gradient`. `state` must come
@@ -184,13 +276,9 @@ inline float forward(const Model& model, const Features& features, Hidden& state
 inline void backward(const Model& model, const Features& features, const Hidden& state,
                      float output_gradient, Model& gradient) {
   const int bucket = model.head[features.kind];
-  gradient.outputBias(bucket) += output_gradient;
   std::array<float, nnue::kHidden> gz;
-  for (int j = 0; j < nnue::kHidden; ++j) {
-    gradient.output(bucket, j) += output_gradient * clamped(state.z[j]);
-    gz[j] = hiddenActive(state.z[j]) ? output_gradient * model.output(bucket, j) : 0.0f;
-    gradient.hiddenBias(bucket, j) += gz[j];
-  }
+  tailBackward(model, bucket, state.z.data(), state.x.data(), state.u.data(), output_gradient,
+               gradient.values.data() + Model::kHiddenBiasAt, gz.data());
   for (int side = 0; side < 2; ++side) {
     const float* values = state.acc[side].data();
     std::array<float, kHalf> da{};

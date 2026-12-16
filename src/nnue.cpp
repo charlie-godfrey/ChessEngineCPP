@@ -35,7 +35,11 @@ struct Network {
   // the opponent's. Kept input by input so that a zero activation costs nothing.
   alignas(64) std::array<std::array<UnitWeights, kAccDim>, kOutputBuckets> hidden_weights;
   std::array<std::array<float, kHidden>, kOutputBuckets> hidden_bias;
-  std::array<std::array<float, kHidden>, kOutputBuckets> output_weights;
+  // [head][input][unit]: turned around from the file's [head][unit][input], so that
+  // an input of zero, which most are, costs nothing.
+  alignas(64) std::array<std::array<std::array<float, kL2>, kL2Inputs>, kOutputBuckets> l2_weights;
+  std::array<std::array<float, kL2>, kOutputBuckets> l2_bias;
+  std::array<std::array<float, kL2>, kOutputBuckets> output_weights;
   std::array<float, kOutputBuckets> output_bias;
   std::array<std::uint8_t, kPositionKinds> head;  // Output head of each kind of position.
 };
@@ -325,6 +329,16 @@ bool load(std::istream& in) {
   std::vector<std::int16_t> hidden(static_cast<std::size_t>(kOutputBuckets) * kHidden * kAccDim);
   read(hidden.data(), hidden.size() * sizeof(hidden[0]));
   read(network->hidden_bias.data(), sizeof(network->hidden_bias));
+  std::vector<float> l2(static_cast<std::size_t>(kOutputBuckets) * kL2 * kL2Inputs);
+  read(l2.data(), l2.size() * sizeof(float));
+  for (int b = 0; b < kOutputBuckets; ++b) {
+    for (int k = 0; k < kL2; ++k) {
+      for (int i = 0; i < kL2Inputs; ++i) {
+        network->l2_weights[b][i][k] = l2[(static_cast<std::size_t>(b) * kL2 + k) * kL2Inputs + i];
+      }
+    }
+  }
+  read(network->l2_bias.data(), sizeof(network->l2_bias));
   read(network->output_weights.data(), sizeof(network->output_weights));
   read(network->output_bias.data(), sizeof(network->output_bias));
   read(network->head.data(), sizeof(network->head));
@@ -353,8 +367,12 @@ bool load(std::istream& in) {
   const auto finite = [](const auto& values) {
     return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });
   };
+  if (!finite(l2)) return false;
   for (int b = 0; b < kOutputBuckets; ++b) {
-    if (!finite(network->hidden_bias[b]) || !finite(network->output_weights[b])) return false;
+    if (!finite(network->hidden_bias[b]) || !finite(network->l2_bias[b]) ||
+        !finite(network->output_weights[b])) {
+      return false;
+    }
   }
   if (!finite(network->output_bias)) return false;
 
@@ -429,10 +447,18 @@ int evaluate(const Position& position) {
     const int count = listActive(values, inputs.data());
     addActive(inputs.data(), count, values, weights.data() + side * kHalf, z);
   }
-  float out = g_network->output_bias[bucket];
+  // As nnue::tail(), input by input.
+  alignas(64) std::array<float, kL2> u = g_network->l2_bias[bucket];
   for (int j = 0; j < kHidden; ++j) {
-    out += std::clamp(z[j], 0.0f, 1.0f) * g_network->output_weights[bucket][j];
+    const float h = std::clamp(z[j], 0.0f, 1.0f);
+    if (h == 0.0f) continue;
+    const float h2 = h * h;
+    const auto& plain = g_network->l2_weights[bucket][j];
+    const auto& squared = g_network->l2_weights[bucket][kHidden + j];
+    for (int k = 0; k < kL2; ++k) u[k] += h * plain[k] + h2 * squared[k];
   }
+  float out = g_network->output_bias[bucket];
+  for (int k = 0; k < kL2; ++k) out += std::clamp(u[k], 0.0f, 1.0f) * g_network->output_weights[bucket][k];
   const float score = std::clamp(out * kScoreScale, -static_cast<float>(kMaxScore),
                                  static_cast<float>(kMaxScore));
   const int clamped = static_cast<int>(std::lround(score));

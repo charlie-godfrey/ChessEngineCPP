@@ -38,7 +38,7 @@ struct Options {
   int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
   std::uint32_t seed = 1;
   float sparsity = 0.0f;  // Cost of each non-zero activation.
-  std::string init;       // Version 5 network whose accumulator to start from.
+  std::string init;       // Version 5 or 6 network to start from (see Model::loadWarm).
 };
 
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
     std::cerr << "Usage: nnue_train --data <records> [--out aurora.nnue] [--positions 2e9]\n"
                  "                  [--batch 16384] [--lr 1e-3] [--final-lr 1e-5]\n"
                  "                  [--held-out 1000000] [--threads N] [--seed N] [--sparsity 0]\n"
-                 "                  [--init <version 5 network>]\n";
+                 "                  [--init <version 5 or 6 network>]\n";
     return 1;
   }
 
@@ -203,12 +203,14 @@ int main(int argc, char** argv) {
 
   Model model;
   model.randomise(options.seed);
+  bool heads_loaded = false;
   if (!options.init.empty()) {
-    if (!model.loadAccumulator(options.init)) {
+    if (!model.loadWarm(options.init, heads_loaded)) {
       std::cerr << "Cannot start from " << options.init << "\n";
       return 1;
     }
-    std::cout << "Accumulator from " << options.init << std::endl;
+    std::cout << (heads_loaded ? "Network and heads from " : "Accumulator from ")
+              << options.init << std::endl;
   }
   {
     // The file is shuffled, so its first 20 million records show how common each
@@ -226,7 +228,7 @@ int main(int argc, char** argv) {
       for (const Record& record : held_out) ++counts[featuresOf(record).kind];
       seen = held_out.size();
     }
-    model.head = chooseHeads(counts, seen / 500);
+    if (!heads_loaded) model.head = chooseHeads(counts, seen / 500);
     std::uint64_t own = 0;
     for (int kind = 0; kind < nnue::kPositionKinds; ++kind) {
       bool owner = true;
@@ -377,24 +379,18 @@ int main(int argc, char** argv) {
       for (std::size_t p = mine; p < mine_end; ++p) {
         const int bucket = model.head[features[p].kind];
         std::array<float, nnue::kHidden> z;
-        float sum = model.outputBias(bucket);
+        std::array<float, nnue::kL2Inputs> x;
+        std::array<float, nnue::kL2> u;
         for (int j = 0; j < nnue::kHidden; ++j) {
           z[j] = model.hiddenBias(bucket, j);
           for (int other = 0; other < threads; ++other) z[j] += partial[other][p * nnue::kHidden + j];
-          sum += std::min(1.0f, std::max(0.0f, z[j])) * model.output(bucket, j);
         }
-        const float prediction = sigmoid(sum);
+        const float prediction = sigmoid(tailForward(model, bucket, z.data(), x.data(), u.data()));
         const float error = prediction - targetOf(chunk[at + p]);
         loss += error * error;
         const float g = 2.0f * error * prediction * (1.0f - prediction);
-        small[Model::kOutputBiasAt - Model::kHiddenBiasAt + bucket] += g;
-        for (int j = 0; j < nnue::kHidden; ++j) {
-          const float gz = hiddenActive(z[j]) ? g * model.output(bucket, j) : 0.0f;
-          hidden_gradient[p * nnue::kHidden + j] = gz;
-          small[bucket * nnue::kHidden + j] += gz;
-          small[Model::kOutputAt - Model::kHiddenBiasAt + bucket * nnue::kHidden + j] +=
-              g * std::min(1.0f, std::max(0.0f, z[j]));
-        }
+        tailBackward(model, bucket, z.data(), x.data(), u.data(), g, small,
+                     hidden_gradient.data() + p * nnue::kHidden);
       }
       losses[t] = loss;
       errors_ready.arrive_and_wait();

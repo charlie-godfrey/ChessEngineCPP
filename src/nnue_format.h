@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -10,8 +11,10 @@
 //                      chosen by where that side's king stands (its king zone)
 //   activation:        a[i] = clamp(acc[i], 0, 1) * clamp(acc[i + kAccDim / 2], 0, 1)
 //                      for i < kAccDim / 2: the own side's, then the opponent's
-//   hidden layer:      h[j] = clamp(hidden_bias[b][j] + a . hidden[b][j], 0, 1)
-//   score:             kScoreScale * (out_bias[b] + h . out[b])
+//   hidden layer:      z[j] = hidden_bias[b][j] + a . hidden[b][j], for j < kHidden
+//   its activation:    x = (clamp(z, 0, 1), clamp(z, 0, 1)^2), as in Stockfish
+//   second layer:      y[k] = clamp(l2_bias[b][k] + x . l2[b][k], 0, 1), for k < kL2
+//   score:             kScoreScale * (out_bias[b] + y . out[b])
 //
 // "Own" is the side to move, and b is the output head, chosen as Stockfish chooses
 // its layer stack: from the stage of the game, which sides have a queen, where the
@@ -19,7 +22,7 @@
 // of position, and a table in the network file maps each to one of the heads, so
 // that rare kinds share the head of a similar common one. In the file, feature
 // weights and biases are multiplied by kQA and hidden weights by kQH; the rest are
-// floats.
+// floats, and tail() below computes them for both the engine and the trainer.
 namespace aurora::nnue {
 
 constexpr int kPieceFeatures = 12 * 64;
@@ -35,6 +38,8 @@ constexpr int kAccDim = AURORA_NNUE_ACC_DIM;
 static_assert(kAccDim > 0 && kAccDim % 256 == 0);
 
 constexpr int kHidden = 16;  // Units in the hidden layer of each head.
+constexpr int kL2Inputs = 2 * kHidden;
+constexpr int kL2 = 32;      // Units in the second layer of each head.
 
 constexpr int kQA = 255;
 constexpr int kQH = 512;
@@ -48,20 +53,43 @@ constexpr int kMaxHiddenWeight = 32767;
 
 // File layout: header; int16 feature weights [kFeatureDim][kAccDim], feature bias
 // [kAccDim] and hidden weights [kOutputBuckets][kHidden][kAccDim]; float hidden
-// biases [kOutputBuckets][kHidden], output weights [kOutputBuckets][kHidden] and
-// output biases [kOutputBuckets]; and the uint8 head of each kind of position
+// biases [kOutputBuckets][kHidden], second layer weights [kOutputBuckets][kL2]
+// [kL2Inputs] and biases [kOutputBuckets][kL2], output weights [kOutputBuckets][kL2]
+// and output biases [kOutputBuckets]; and the uint8 head of each kind of position
 // [kPositionKinds].
 struct NnueHeader {
   char magic[8] = {'A', 'U', 'R', 'N', 'N', 'U', 'E', '\0'};
-  std::uint32_t version = 6;
+  std::uint32_t version = 7;
   std::uint32_t feature_dim = kFeatureDim;
   std::uint32_t acc_dim = kAccDim;
   std::uint32_t output_buckets = kOutputBuckets;
   std::uint32_t hidden = kHidden;
+  std::uint32_t l2 = kL2;
   std::int32_t qa = kQA;
   std::int32_t qh = kQH;
   std::int32_t score_scale = kScoreScale;
 };
+
+// The layers after the hidden one, for one head: from the hidden units z, before
+// activation, to the output (1.0 is kScoreScale centipawns). Leaves the second
+// layer's inputs in x and its units, before clamping, in u, for the trainer.
+inline float tail(const float* z, const float* l2, const float* l2_bias, const float* out,
+                  float out_bias, float* x, float* u) {
+  for (int j = 0; j < kHidden; ++j) {
+    const float h = std::clamp(z[j], 0.0f, 1.0f);
+    x[j] = h;
+    x[kHidden + j] = h * h;
+  }
+  float sum = out_bias;
+  for (int k = 0; k < kL2; ++k) {
+    const float* weights = l2 + k * kL2Inputs;
+    float v = l2_bias[k];
+    for (int i = 0; i < kL2Inputs; ++i) v += x[i] * weights[i];
+    u[k] = v;
+    sum += std::clamp(v, 0.0f, 1.0f) * out[k];
+  }
+  return sum;
+}
 
 // King zones, seen from the side's own end with the king on files a-d (the board
 // is mirrored when it is on e-h): the corner of rank 1, where a castled king
