@@ -3,7 +3,11 @@
 // other, and the result nudges them towards the winner.
 //
 // Games use a fixed number of nodes per move, so other programs running on the
-// machine do not disturb the result.
+// machine do not disturb the result. They start from a book of openings (--book,
+// one line of UCI moves per opening) or else from eight random moves. --only picks
+// the parameters to tune; the rest keep their starting values. The values saved
+// at the end are the average over the last part of the run (--average), which
+// smooths out the random wandering of the final steps.
 #include "evaluate.h"
 #include "movegen.h"
 #include "nnue.h"
@@ -37,7 +41,51 @@ struct Options {
   double rate = 0.5;  // Size of the first steps, in parameter steps per decisive pair.
   std::string params;  // Starting point; the built-in values if empty.
   std::string out = "spsa_params.json";
+  std::string book;     // Openings, one line of UCI moves each.
+  std::string only;     // Comma-separated names of the parameters to tune.
+  double average = 0.25;  // Fraction of the run, at its end, whose values are averaged.
 };
+
+// The openings of a book, as lists of moves. Lines that are not legal are skipped.
+std::vector<std::vector<Move>> loadBook(const std::string& path) {
+  std::vector<std::vector<Move>> book;
+  std::ifstream in(path);
+  std::string line;
+  while (std::getline(in, line)) {
+    std::istringstream words(line);
+    std::string word;
+    Position position;
+    position.set_startpos();
+    std::vector<Move> opening;
+    bool legal = true;
+    while (legal && words >> word) {
+      MoveList moves;
+      generateLegalMoves(position, moves);
+      legal = false;
+      for (std::size_t i = 0; i < moves.size(); ++i) {
+        if (toUci(moves[i]) == word) {
+          opening.push_back(moves[i]);
+          position.apply_move(moves[i]);
+          legal = true;
+          break;
+        }
+      }
+    }
+    if (legal && !opening.empty()) book.push_back(std::move(opening));
+  }
+  return book;
+}
+
+Position bookOpening(const std::vector<Move>& opening, std::vector<ZobristKey>& keys) {
+  Position position;
+  position.set_startpos();
+  keys.assign(1, position.key());
+  for (Move move : opening) {
+    position.apply_move(move);
+    keys.push_back(position.key());
+  }
+  return position;
+}
 
 // A position after eight random moves that is still roughly level.
 Position randomOpening(std::mt19937_64& rng, std::vector<ZobristKey>& keys) {
@@ -104,9 +152,13 @@ bool parse(int argc, char** argv, Options& options) {
     else if (arg == "--rate") options.rate = std::atof(value);
     else if (arg == "--params") options.params = value;
     else if (arg == "--out") options.out = value;
+    else if (arg == "--book") options.book = value;
+    else if (arg == "--only") options.only = value;
+    else if (arg == "--average") options.average = std::atof(value);
     else return false;
   }
-  return options.pairs > 0 && options.nodes > 0 && options.threads > 0;
+  return options.pairs > 0 && options.nodes > 0 && options.threads > 0 &&
+         options.average >= 0.0 && options.average <= 1.0;
 }
 
 }  // namespace
@@ -115,7 +167,8 @@ int main(int argc, char** argv) {
   Options options;
   if (!parse(argc, argv, options)) {
     std::cerr << "Usage: spsa [--pairs 10000] [--nodes 8000] [--threads N] [--rate 0.5]\n"
-                 "            [--params start.json] [--out spsa_params.json] [--seed N]\n";
+                 "            [--params start.json] [--out spsa_params.json] [--seed N]\n"
+                 "            [--book openings.uci] [--only name,name,...] [--average 0.25]\n";
     return 1;
   }
   EngineParams start;
@@ -131,13 +184,36 @@ int main(int argc, char** argv) {
   if (!nnue::loadDefault()) return 1;
   nnue::setEnabled(true);
 
+  std::vector<std::vector<Move>> book;
+  if (!options.book.empty()) {
+    book = loadBook(options.book);
+    if (book.empty()) {
+      std::cerr << "No openings in " << options.book << "\n";
+      return 1;
+    }
+    std::cout << book.size() << " openings from " << options.book << std::endl;
+  }
+
   std::vector<SearchParamInfo> tuned;
   std::vector<double> value;
+  const std::string only = "," + options.only + ",";
   for (const SearchParamInfo& info : searchParamList()) {
     if (info.step == 0) continue;
+    if (!options.only.empty() && only.find("," + std::string(info.name) + ",") == std::string::npos) continue;
     tuned.push_back(info);
     value.push_back(start.search.*info.value);
   }
+  if (tuned.empty()) {
+    std::cerr << "No parameters to tune\n";
+    return 1;
+  }
+  std::cout << "Tuning";
+  for (const SearchParamInfo& info : tuned) std::cout << " " << info.name;
+  std::cout << std::endl;
+  // Sums of the values after each pair of the last part of the run.
+  const int average_from = options.pairs - static_cast<int>(options.average * options.pairs);
+  std::vector<double> sum(tuned.size(), 0.0);
+  int summed = 0;
 
   std::mutex mutex;
   int started = 0;
@@ -156,6 +232,14 @@ int main(int argc, char** argv) {
     EngineParams params = start;
     for (std::size_t i = 0; i < tuned.size(); ++i) {
       params.search.*tuned[i].value = static_cast<int>(std::lround(value[i]));
+    }
+    return params;
+  };
+  const auto averaged = [&] {
+    EngineParams params = current();
+    if (summed == 0) return params;
+    for (std::size_t i = 0; i < tuned.size(); ++i) {
+      params.search.*tuned[i].value = static_cast<int>(std::lround(sum[i] / summed));
     }
     return params;
   };
@@ -191,7 +275,8 @@ int main(int argc, char** argv) {
       minus.setParams(minus_params);
 
       std::vector<ZobristKey> keys;
-      const Position opening = randomOpening(rng, keys);
+      const Position opening =
+          book.empty() ? randomOpening(rng, keys) : bookOpening(book[rng() % book.size()], keys);
       const int result = playGame(opening, keys, plus, minus, options.nodes) -
                          playGame(opening, keys, minus, plus, options.nodes);
 
@@ -202,6 +287,10 @@ int main(int argc, char** argv) {
       }
       draws += result == 0;
       ++finished;
+      if (finished > average_from) {
+        for (std::size_t i = 0; i < tuned.size(); ++i) sum[i] += value[i];
+        ++summed;
+      }
       if (finished % std::max(1, options.pairs / 40) == 0 || finished == options.pairs) {
         std::cout << finished << " pairs (" << 100 * draws / finished << "% level):";
         for (std::size_t i = 0; i < tuned.size(); ++i) {
@@ -215,6 +304,12 @@ int main(int argc, char** argv) {
   std::vector<std::thread> workers;
   for (int i = 0; i < options.threads; ++i) workers.emplace_back(work);
   for (std::thread& worker : workers) worker.join();
-  std::cout << "Saved " << options.out << ". Confirm it with a match before using it.\n";
+  const EngineParams result = averaged();
+  std::ofstream(options.out) << engineParamsToJson(result) << "\n";
+  std::cout << "Average of the last " << summed << " pairs:";
+  for (std::size_t i = 0; i < tuned.size(); ++i) {
+    std::cout << " " << tuned[i].name << "=" << result.search.*tuned[i].value;
+  }
+  std::cout << "\nSaved " << options.out << ". Confirm it with a match before using it.\n";
   return 0;
 }
