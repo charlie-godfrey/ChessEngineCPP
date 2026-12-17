@@ -88,40 +88,67 @@ struct Model {
   // of kHidden units) everything, with the new second layer set up so that the
   // network computes exactly what the old one did: unit j < kHidden passes on
   // clamp(z[j]) and has the old output weight, and the other units start with
-  // small random weights and no say in the output. Version 6 also brings its head
-  // table, which `heads` then holds. Weights that `randomise` set and the file
-  // does not have are kept.
+  // small random weights and no say in the output. From version 7 or 8 files,
+  // everything as it is. Files from version 6 on also bring their head table,
+  // which `heads` then holds. Files with the three king zones of version 7 and
+  // before give each zone here the weights of the old zone that holds it, which
+  // again leaves what the network computes unchanged. Weights that `randomise`
+  // set and the file does not have are kept.
   bool loadWarm(const std::string& path, bool& heads) {
     heads = false;
     std::ifstream in(path, std::ios::binary);
     char magic[8];
-    std::uint32_t version = 0, feature_dim = 0, acc_dim = 0, buckets = 0, hidden = 0;
+    std::uint32_t version = 0, feature_dim = 0, acc_dim = 0, buckets = 0, hidden = 0, l2_units = 0;
     std::int32_t qa = 0, q2 = 0, scale = 0;
     in.read(magic, 8);
     in.read(reinterpret_cast<char*>(&version), 4);
     in.read(reinterpret_cast<char*>(&feature_dim), 4);
     in.read(reinterpret_cast<char*>(&acc_dim), 4);
     in.read(reinterpret_cast<char*>(&buckets), 4);
-    if (version == 6) in.read(reinterpret_cast<char*>(&hidden), 4);
+    if (version >= 6) in.read(reinterpret_cast<char*>(&hidden), 4);
+    if (version >= 7) in.read(reinterpret_cast<char*>(&l2_units), 4);
     in.read(reinterpret_cast<char*>(&qa), 4);
     in.read(reinterpret_cast<char*>(&q2), 4);
     in.read(reinterpret_cast<char*>(&scale), 4);
-    if (!in || std::string(magic, 7) != "AURNNUE" || (version != 5 && version != 6) ||
-        feature_dim != static_cast<std::uint32_t>(nnue::kFeatureDim) ||
+    const bool old_zones =
+        feature_dim == static_cast<std::uint32_t>(nnue::kOldKingZones * nnue::kPieceFeatures);
+    if (!in || std::string(magic, 7) != "AURNNUE" || version < 5 || version > 8 ||
+        (feature_dim != static_cast<std::uint32_t>(nnue::kFeatureDim) && !old_zones) ||
         acc_dim != static_cast<std::uint32_t>(nnue::kAccDim) || qa != nnue::kQA ||
         buckets != static_cast<std::uint32_t>(kBuckets) ||
-        (version == 6 && (hidden != static_cast<std::uint32_t>(nnue::kHidden) || q2 != nnue::kQH))) {
+        (version >= 6 && (hidden != static_cast<std::uint32_t>(nnue::kHidden) || q2 != nnue::kQH)) ||
+        (version >= 7 && l2_units != static_cast<std::uint32_t>(nnue::kL2))) {
       return false;
     }
-    const std::size_t ints = version == 5 ? kHiddenAt : kHiddenBiasAt;
-    std::vector<std::int16_t> weights(ints);
+    // The feature weights, then the rest of the int16 part.
+    const std::size_t file_features = static_cast<std::size_t>(feature_dim) * nnue::kAccDim;
+    const std::size_t rest = (version == 5 ? kHiddenAt : kHiddenBiasAt) - kBiasAt;
+    std::vector<std::int16_t> weights(file_features + rest);
     in.read(reinterpret_cast<char*>(weights.data()),
             static_cast<std::streamsize>(weights.size() * sizeof(std::int16_t)));
     if (!in) return false;
-    for (std::size_t i = 0; i < ints; ++i) {
-      values[i] = static_cast<float>(weights[i]) / (i < kHiddenAt ? nnue::kQA : nnue::kQH);
+    for (int f = 0; f < nnue::kFeatureDim; ++f) {
+      const int zone = f / nnue::kPieceFeatures;
+      const int from = (old_zones ? nnue::oldKingZone(zone) : zone) * nnue::kPieceFeatures +
+                       f % nnue::kPieceFeatures;
+      for (int i = 0; i < nnue::kAccDim; ++i) {
+        feature(f)[i] = static_cast<float>(weights[static_cast<std::size_t>(from) * nnue::kAccDim + i]) / nnue::kQA;
+      }
+    }
+    for (std::size_t i = 0; i < rest; ++i) {
+      const std::size_t at = kBiasAt + i;
+      values[at] = static_cast<float>(weights[file_features + i]) / (at < kHiddenAt ? nnue::kQA : nnue::kQH);
     }
     if (version == 5) return true;
+
+    if (version >= 7) {
+      in.read(reinterpret_cast<char*>(values.data() + kHiddenBiasAt),
+              static_cast<std::streamsize>((kSize - kHiddenBiasAt) * sizeof(float)));
+      in.read(reinterpret_cast<char*>(head.data()), sizeof(head));
+      if (!in) return false;
+      heads = true;
+      return true;
+    }
 
     std::vector<float> small(kBuckets * (2 * nnue::kHidden) + kBuckets);
     in.read(reinterpret_cast<char*>(small.data()),

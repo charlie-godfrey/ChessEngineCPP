@@ -13,6 +13,7 @@ endif()
 option(AURORA_ENABLE_LTO "Enable link-time optimization" OFF)
 option(AURORA_TUNE "Offer the search parameters as UCI options" OFF)
 set(AURORA_NNUE_ACC_DIM 1024 CACHE STRING "Width of each side of the NNUE network")
+set(AURORA_NNUE_KING_ZONES 8 CACHE STRING "King zones of the NNUE network: 8, or 3 as in earlier networks")
 set(AURORA_NETWORK ${CMAKE_CURRENT_SOURCE_DIR}/networks/aurora.nnue CACHE FILEPATH
     "Network built into the engine; must match AURORA_NNUE_ACC_DIM")
 option(AURORA_MARCH_NATIVE "Enable -march=native (GCC/Clang)" OFF)
@@ -73,7 +74,8 @@ target_include_directories(aurora_engine PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(aurora_engine PUBLIC Threads::Threads)
-target_compile_definitions(aurora_engine PUBLIC AURORA_NNUE_ACC_DIM=${AURORA_NNUE_ACC_DIM})
+target_compile_definitions(aurora_engine PUBLIC AURORA_NNUE_ACC_DIM=${AURORA_NNUE_ACC_DIM}
+                           AURORA_NNUE_KING_ZONES=${AURORA_NNUE_KING_ZONES})
 if(AURORA_TUNE)
   target_compile_definitions(aurora_engine PRIVATE AURORA_TUNE)
 endif()

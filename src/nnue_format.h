@@ -26,7 +26,12 @@
 namespace aurora::nnue {
 
 constexpr int kPieceFeatures = 12 * 64;
-constexpr int kKingZones = 3;
+// Set by the AURORA_NNUE_KING_ZONES build option: 8, or the 3 of earlier networks.
+#ifndef AURORA_NNUE_KING_ZONES
+#define AURORA_NNUE_KING_ZONES 8
+#endif
+constexpr int kKingZones = AURORA_NNUE_KING_ZONES;
+static_assert(kKingZones == 8 || kKingZones == 3);
 constexpr int kFeatureDim = kKingZones * kPieceFeatures;
 constexpr int kPositionKinds = 192;
 constexpr int kOutputBuckets = 32;
@@ -59,7 +64,7 @@ constexpr int kMaxHiddenWeight = 32767;
 // [kPositionKinds].
 struct NnueHeader {
   char magic[8] = {'A', 'U', 'R', 'N', 'N', 'U', 'E', '\0'};
-  std::uint32_t version = 7;
+  std::uint32_t version = 8;
   std::uint32_t feature_dim = kFeatureDim;
   std::uint32_t acc_dim = kAccDim;
   std::uint32_t output_buckets = kOutputBuckets;
@@ -92,10 +97,22 @@ inline float tail(const float* z, const float* l2, const float* l2_bias, const f
 }
 
 // King zones, seen from the side's own end with the king on files a-d (the board
-// is mirrored when it is on e-h): the corner of rank 1, where a castled king
-// stands; the rest of ranks 1-2; and everything further up.
+// is mirrored when it is on e-h): on rank 1, the corner where a castled king
+// stands (a-b), c and d; on rank 2, a-b and c-d; then rank 3, ranks 4-5 and
+// ranks 6-8.
 constexpr int kingZone(int rank, int file) {
-  return rank == 0 && file < 2 ? 0 : rank < 2 ? 1 : 2;
+  if (kKingZones == 3) return rank == 0 && file < 2 ? 0 : rank < 2 ? 1 : 2;
+  if (rank == 0) return file < 2 ? 0 : file == 2 ? 1 : 2;
+  if (rank == 1) return file < 2 ? 3 : 4;
+  return rank == 2 ? 5 : rank < 5 ? 6 : 7;
+}
+
+// The zone of the three-zone networks (version 7 and before) that holds each of
+// these zones, so that the trainer can start from one: the corner of rank 1; the
+// rest of ranks 1-2; and everything further up.
+constexpr int kOldKingZones = 3;
+constexpr int oldKingZone(int zone) {
+  return kKingZones == 3 ? zone : zone == 0 ? 0 : zone < 5 ? 1 : 2;
 }
 
 // How a side's view depends on its king: the zone times two, plus 1 if mirrored.

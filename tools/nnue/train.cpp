@@ -40,6 +40,10 @@ struct Options {
   float sparsity = 0.0f;  // Cost of each non-zero activation.
   std::string init;       // Version 5 or 6 network to start from (see Model::loadWarm).
   std::string held_out_from;  // Another file whose start to hold out, instead of the data's.
+  double from = 0;            // Train only on records [from, to) of the data (0: all).
+  double to = 0;
+  float wdl = 1.0f;           // Weight of the score against the game result, where known.
+  float result_scale = 90.0f; // Centipawns in score = sigmoid(cp / this) for game results.
 };
 
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
@@ -48,10 +52,26 @@ float targetOf(const Record& record) {
   return sigmoid(static_cast<float>(record.score) / nnue::kScoreScale);
 }
 
+// What the trainer aims for: the score, or with --wdl below 1, a blend of the
+// score and the game result where the record has one (see convert.cpp). They are
+// blended as expected scores, with result_scale relating centipawns to expected
+// score in these games, and the blend is turned back into centipawns, so that the
+// network's scores keep their size.
+float trainingTarget(const Record& record, const Options& options) {
+  if (options.wdl >= 1.0f || record.reserved[1] != 1) return targetOf(record);
+  const float result = static_cast<float>(record.reserved[0]) * 0.5f;  // 0, 0.5 or 1
+  const float expected =
+      options.wdl * sigmoid(static_cast<float>(record.score) / options.result_scale) +
+      (1.0f - options.wdl) * result;
+  const float logit = std::log(expected / (1.0f - expected));
+  return sigmoid(logit * options.result_scale / nnue::kScoreScale);
+}
+
 // Reads the training part of the file over and over, one chunk ahead.
 class Reader {
  public:
-  Reader(const std::string& path, std::size_t skip) : in_(path, std::ios::binary), skip_(skip) {
+  Reader(const std::string& path, std::size_t skip, std::size_t end)
+      : in_(path, std::ios::binary), skip_(skip), end_(end), at_(skip) {
     in_.seekg(static_cast<std::streamoff>(skip * sizeof(Record)));
     next_ = std::async(std::launch::async, [this] { return read(); });
   }
@@ -67,12 +87,16 @@ class Reader {
     std::vector<Record> records(kChunk);
     std::size_t have = 0;
     while (have < kChunk) {
+      const std::size_t want = std::min(kChunk - have, end_ - at_);
       in_.read(reinterpret_cast<char*>(records.data() + have),
-               static_cast<std::streamsize>((kChunk - have) * sizeof(Record)));
-      have += static_cast<std::size_t>(in_.gcount()) / sizeof(Record);
-      if (have < kChunk) {
+               static_cast<std::streamsize>(want * sizeof(Record)));
+      const std::size_t got = static_cast<std::size_t>(in_.gcount()) / sizeof(Record);
+      have += got;
+      at_ += got;
+      if (got < want || at_ >= end_) {
         in_.clear();
         in_.seekg(static_cast<std::streamoff>(skip_ * sizeof(Record)));
+        at_ = skip_;
       }
     }
     return records;
@@ -80,6 +104,8 @@ class Reader {
 
   std::ifstream in_;
   std::size_t skip_;
+  std::size_t end_;
+  std::size_t at_;
   std::future<std::vector<Record>> next_;
 };
 
@@ -170,10 +196,15 @@ bool parse(int argc, char** argv, Options& options) {
     else if (arg == "--init") options.init = value;
     else if (arg == "--held-out-from") options.held_out_from = value;
     else if (arg == "--sparsity") options.sparsity = static_cast<float>(std::atof(value));
+    else if (arg == "--from") options.from = std::atof(value);
+    else if (arg == "--to") options.to = std::atof(value);
+    else if (arg == "--wdl") options.wdl = static_cast<float>(std::atof(value));
+    else if (arg == "--result-scale") options.result_scale = static_cast<float>(std::atof(value));
     else return false;
   }
   return !options.data.empty() && options.batch >= 1 && options.batch <= kChunk &&
-         options.threads >= 1 && options.positions >= 1;
+         options.threads >= 1 && options.positions >= 1 && options.wdl > 0.0f &&
+         options.wdl <= 1.0f && options.result_scale > 0.0f;
 }
 
 }  // namespace
@@ -185,7 +216,8 @@ int main(int argc, char** argv) {
                  "                  [--batch 16384] [--lr 1e-3] [--final-lr 1e-5]\n"
                  "                  [--held-out 1000000] [--threads N] [--seed N] [--sparsity 0]\n"
                  "                  [--init <version 5 or 6 network>]\n"
-                 "                  [--held-out-from <records>]\n";
+                 "                  [--held-out-from <records>] [--from N] [--to N]\n"
+                 "                  [--wdl 1] [--result-scale 90]\n";
     return 1;
   }
 
@@ -213,7 +245,17 @@ int main(int argc, char** argv) {
     return 1;
   }
   data.close();
-  std::cout << total - skip << " training and " << held_out.size()
+  // With --held-out-from, --from and --to pick part of the data to train on.
+  std::size_t end = total;
+  if (!options.held_out_from.empty()) {
+    skip = std::min(total - 1, static_cast<std::size_t>(options.from));
+    if (options.to > 0) end = std::clamp(static_cast<std::size_t>(options.to), skip + 1, total);
+  }
+  if (end - skip < options.batch) {
+    std::cerr << "Too few records to train on\n";
+    return 1;
+  }
+  std::cout << end - skip << " training and " << held_out.size()
             << " held-out positions, " << options.threads << " threads" << std::endl;
 
   Model model;
@@ -276,7 +318,7 @@ int main(int argc, char** argv) {
   const std::size_t batches =
       std::max<std::size_t>(1, static_cast<std::size_t>(options.positions / options.batch));
   const std::size_t report_every = std::max<std::size_t>(1, batches / 40);
-  Reader reader(options.data, skip);
+  Reader reader(options.data, skip, end);
   std::vector<Record> chunk = reader.chunk();
   std::size_t at = 0;
   std::size_t step = 0;
@@ -401,7 +443,7 @@ int main(int argc, char** argv) {
           for (int other = 0; other < threads; ++other) z[j] += partial[other][p * nnue::kHidden + j];
         }
         const float prediction = sigmoid(tailForward(model, bucket, z.data(), x.data(), u.data()));
-        const float error = prediction - targetOf(chunk[at + p]);
+        const float error = prediction - trainingTarget(chunk[at + p], options);
         loss += error * error;
         const float g = 2.0f * error * prediction * (1.0f - prediction);
         tailBackward(model, bucket, z.data(), x.data(), u.data(), g, small,
