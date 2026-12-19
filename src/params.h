@@ -15,11 +15,7 @@ struct SearchParams {
   int rfp_margin = 140;    // Per depth.
   int razor_margin = 361;  // Per depth.
   int futility_margin_per_depth = 118;
-  int probcut_margin = 548;
-
-  int null_reduction_base = 4;
-  int null_reduction_extra = 1;
-  int null_reduction_depth_threshold = 6;
+  int probcut_margin = 220;
 
   int lmp_base = 11;
   int lmp_depth_sq_coeff = 1;
@@ -28,10 +24,9 @@ struct SearchParams {
   int lmr_move_threshold = 1;
   int lmr_base = 50;      // Hundredths of a ply.
   int lmr_divisor = 154;  // Hundredths. Larger reduces late moves less.
-  int lmr_history_divisor = 6114;  // History worth one ply of reduction.
+  int lmr_history_divisor = 10190;  // History worth one ply of reduction.
 
   int singular_margin = 43;  // Per depth, in sixteenths of a centipawn.
-  int check_extension = 1;
 
   int history_bonus = 87;  // Per depth.
   int history_bonus_max = 980;

@@ -6,6 +6,7 @@
 #include "nnue.h"
 #include "position.h"
 #include "search.h"
+#include "time_manager.h"
 
 #include <algorithm>
 #include <cctype>
@@ -263,14 +264,10 @@ void Uci::handleGo(std::istringstream& iss) {
       // No soft limit: use all of it, less the time for messages to the GUI.
       limits.hard_time_ms = std::max(1, movetime - move_overhead_ms_);
     } else if (has_clock[us]) {
-      // Leave time for messages to and from the GUI on every move.
-      const int remaining = std::max(1, time_left[us] - move_overhead_ms_);
-      const int moves_left = movestogo > 0 ? movestogo : 30;
-      // Never plan to use more than a third of what is left.
-      const int target =
-          std::max(1, std::min(remaining / moves_left + increment[us] * 3 / 4, remaining / 3));
-      limits.soft_time_ms = target;
-      limits.hard_time_ms = std::max(1, std::min(target * 3, remaining * 3 / 4));
+      const TimeBudget budget = allocateTime(time_left[us], increment[us], movestogo,
+                                             move_overhead_ms_, position_.fullmove_number());
+      limits.soft_time_ms = budget.soft_ms;
+      limits.hard_time_ms = budget.hard_ms;
     } else if (!depth_set && limits.max_nodes == 0 && limits.mate_in <= 0 && !ponder) {
       limits.max_depth = 6;  // A bare "go".
     }

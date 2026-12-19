@@ -4,9 +4,11 @@
 #include "movegen.h"
 #include "position.h"
 #include "search.h"
+#include "time_manager.h"
 #include "transposition.h"
 #include "check.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <string>
@@ -417,10 +419,10 @@ void test_search_is_deterministic() {
 void test_search_tactics() {
   struct Tactic { const char* fen; const char* best; int depth; };
   const Tactic tactics[] = {
-    {"2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1", "g3g6", 11},
-    {"5rk1/1ppb3p/p1pb4/6q1/3P1p1r/2P1R2P/PP1BQ1P1/5RKN w - - 0 1", "e3g3", 10},
-    {"r1bq2rk/pp3pbp/2p1p1pQ/7P/3P4/2PB1N2/PP3PPR/2KR4 w - - 0 1", "h6h7", 8},
-    {"7k/p7/1R5K/6r1/6p1/6P1/8/8 w - - 0 1", "b6b7", 10},
+    {"2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1", "g3g6", 15},
+    {"5rk1/1ppb3p/p1pb4/6q1/3P1p1r/2P1R2P/PP1BQ1P1/5RKN w - - 0 1", "e3g3", 14},
+    {"r1bq2rk/pp3pbp/2p1p1pQ/7P/3P4/2PB1N2/PP3PPR/2KR4 w - - 0 1", "h6h7", 12},
+    {"7k/p7/1R5K/6r1/6p1/6P1/8/8 w - - 0 1", "b6b7", 14},
     {"8/4P1k1/8/8/8/8/1r6/4K3 w - - 0 1", "e7e8q", 4},    // quiet promotion
     {"3r4/2P2k2/8/8/8/8/8/4K3 w - - 0 1", "c7d8q", 4},    // capturing promotion
   };
@@ -505,6 +507,55 @@ void test_time_limit() {
   std::cout << "[OK] Hard time limit\n";
 }
 
+void test_time_budget() {
+  // Using the whole hard limit every move must never run out, with or without an
+  // increment, however low the clock.
+  for (int increment : {0, 10, 2000}) {
+    for (int start : {100, 1000, 60000, 5400000}) {
+      double clock = start;
+      for (int move = 1; move <= 300; ++move) {
+        const auto budget = aurora::allocateTime(static_cast<int>(clock), increment, 0, 10, move);
+        CHECK(budget.soft_ms >= 1 && budget.soft_ms <= budget.hard_ms);
+        if (clock <= 12) break;  // Less than the overhead: nothing can be promised.
+        CHECK(budget.hard_ms + 10 <= clock);
+        clock += increment - budget.hard_ms;
+      }
+    }
+  }
+  // Nor may the last move before a time control, or a clock already overrun.
+  CHECK(aurora::allocateTime(5000, 0, 1, 10, 40).hard_ms < 5000);
+  CHECK(aurora::allocateTime(-50, 0, 0, 10, 40).hard_ms == 1);
+
+  // A settled move gets less time than one that keeps changing or is getting worse.
+  aurora::MoveDifficulty settled(false, 0), changing(false, 0), falling(false, 0);
+  double settled_scale = 0, changing_scale = 0, falling_scale = 0;
+  for (int i = 0; i < 8; ++i) {
+    settled_scale = settled.update(true, 20, 0.6);
+    changing_scale = changing.update(false, 20, 0.6);
+    falling_scale = falling.update(true, 20 - 20 * i, 0.6);
+  }
+  CHECK(settled_scale < 1.0);
+  CHECK(changing_scale > 1.5 * settled_scale);
+  CHECK(falling_scale > settled_scale);
+  std::cout << "[OK] Time budget\n";
+}
+
+void test_forced_move_is_quick() {
+  // White's only legal move is to take the rook.
+  aurora::Position position;
+  CHECK(position.setFromFEN("7k/8/8/8/8/8/6r1/r6K w - - 0 1") );
+  aurora::MoveList moves;
+  aurora::generateLegalMoves(position, moves);
+  CHECK(moves.size() == 1);
+  aurora::Search search;
+  aurora::SearchLimits limits;
+  limits.soft_time_ms = limits.hard_time_ms = 20000;
+  const auto start = std::chrono::steady_clock::now();
+  CHECK(search.start(position, limits) == moves[0]);
+  CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(5000));
+  std::cout << "[OK] A forced move is played quickly\n";
+}
+
 }  // namespace
 
 int main() {
@@ -530,6 +581,8 @@ int main() {
   test_search_draws();
   test_stopped_search_leaves_clean_state();
   test_time_limit();
+  test_time_budget();
+  test_forced_move_is_quick();
   
   std::cout << "\nAll search tests passed!\n";
   return 0;

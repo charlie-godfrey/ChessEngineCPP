@@ -116,32 +116,32 @@ class Search {
     int score;
   };
 
-  std::array<std::array<Move, 2>, kMaxDepth> killers_{};
-
   // Quiet history: [color][from * 64 + to]
   std::array<std::array<int, 4096>, 2> history_{};
-
-  // Countermove: [piece][to_square] -> refutation move
-  std::array<std::array<Move, 64>, 12> countermove_{};
 
   // Capture history: [piece][to][captured_type]
   std::array<std::array<std::array<int, 6>, 64>, 12> capture_history_{};
 
   static constexpr int kLmrMaxDepth = 64;
   static constexpr int kLmrMaxMoves = 64;
-  std::array<std::array<int, kLmrMaxMoves>, kLmrMaxDepth> lmr_table_{};
+  std::array<std::array<int, kLmrMaxMoves>, kLmrMaxDepth> lmr_table_{};  // In 1024ths of a ply.
 
   // What the search knows about each position on the current line.
   struct Stack {
     int static_eval = 0;
     Move move = kNullMove;      // Played from here; kNullMove for a null move.
     Move excluded = kNullMove;  // Left out while testing whether it is singular.
+    int pawn_slot = 0;          // Row of the pawn history.
   };
   std::array<Stack, kMaxPly> stack_{};
 
   // How good a quiet move [piece][to] was after an earlier move [piece][to].
   using PieceTo = std::array<std::array<std::int16_t, 64>, 12>;
   std::vector<std::array<PieceTo, 64>> continuation_;
+
+  // How good a quiet move [piece][to] was with this pawn structure.
+  static constexpr std::size_t kPawnHistorySize = 1024;
+  std::vector<PieceTo> pawn_history_;
 
   // How far off the static evaluation has been, by side to move and by features
   // of the position: the pawns, White's pieces and Black's pieces.
@@ -153,6 +153,10 @@ class Search {
   // Keys of every position before the current one, from the game and then from
   // the line being searched.
   std::vector<ZobristKey> key_history_;
+  // Nodes spent below each root move this search, by [from * 64 + to].
+  std::array<std::uint64_t, 4096> root_effort_{};
+  // The last root move to raise alpha, so an unfinished iteration is not wasted.
+  Move root_raised_ = kNullMove;
 
   std::shared_ptr<TranspositionTable> tt_;
   std::vector<std::unique_ptr<Search>> helpers_;
@@ -179,7 +183,7 @@ class Search {
   std::atomic<Clock::rep> clock_start_{0};
 
   int negamax(Position& position, int depth, int alpha, int beta, int ply,
-              Move prev_move, bool allow_null);
+              bool allow_null, bool cut_node);
   int quiescence(Position& position, int alpha, int beta, int qdepth, int ply);
 
   void makeMove(Position& position, Move move, Undo& undo);
@@ -201,8 +205,8 @@ class Search {
   int evaluateCorrected(const Position& position) const;
   int corrected(const Position& position, int raw) const;
   void updateCorrection(const Position& position, int difference, int depth);
-  void updateCaptureHistory(Move move, int depth);
-  void updateCutoffTables(Color color, Move move, Move prev_move, int depth, int ply);
+  void updateCaptureHistory(Move move, int depth, bool good);
+  void updateCutoffTables(Color color, Move move, int depth, int ply);
   int elapsedMs() const;  // As the time limits see it.
 };
 
