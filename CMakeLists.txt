@@ -98,6 +98,11 @@ target_link_libraries(tuner PRIVATE aurora_engine)
 add_executable(spsa tools/spsa.cpp)
 target_link_libraries(spsa PRIVATE aurora_engine)
 
+if(UNIX)
+  add_executable(sprt tools/sprt.cpp)
+  target_link_libraries(sprt PRIVATE aurora_engine)
+endif()
+
 add_executable(nnue_sample tools/nnue/sample.cpp)
 target_link_libraries(nnue_sample PRIVATE aurora_engine)
 
