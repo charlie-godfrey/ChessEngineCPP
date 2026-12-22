@@ -48,20 +48,11 @@ bool is_tactical(Move move) {
   return is_capture(move) || promotion_piece(move) == PieceType::Queen;
 }
 
-bool contains(const MoveList& moves, Move move) {
-  const Move* end = moves.data() + moves.size();
-  return std::find(moves.data(), end, move) != end;
-}
-
 int mvv_lva(Move move) {
   if (!is_capture(move)) return 0;
   return piece_value(piece_type_of(captured_piece(move))) * 100 -
          piece_value(piece_type_of(moved_piece(move)));
 }
-
-// Move-ordering bands. Within a band, higher is still better.
-constexpr int kHashMoveScore = 1 << 30;
-constexpr int kTacticalScore = 1 << 28;
 
 // Swaps the best remaining move to position i. Cheaper than a full sort because
 // most nodes cut off after a move or two.
@@ -174,6 +165,10 @@ void Search::updateQuietHistories(Color color, Move move, int bonus, int ply) {
   nudge(pawn_history_[stack_[ply].pawn_slot][static_cast<int>(moved_piece(move))]
                      [square_index(to_square(move))],
         bonus, kHistoryLimit);
+  updateContinuation(move, bonus, ply);
+}
+
+void Search::updateContinuation(Move move, int bonus, int ply) {
   for (int back : {1, 2, 4}) {
     if (back > ply) break;
     const Move earlier = stack_[ply - back].move;
@@ -229,9 +224,24 @@ int Search::evaluateCorrected(const Position& position, int ply) const {
   return corrected(position, eval_for_side(position), ply);
 }
 
-// The static evaluation: the network's, corrected by how far off it has been in
-// similar positions, then drawn towards 0 as the fifty-move limit nears.
-int Search::corrected(const Position& position, int raw, int ply) const {
+namespace {
+constexpr int kFullMaterial = 8000;  // Both sides at the start, roughly.
+
+int total_material(const Position& position) {
+  int total = 0;
+  for (PieceType type : {PieceType::Pawn, PieceType::Knight, PieceType::Bishop, PieceType::Rook,
+                         PieceType::Queen}) {
+    total += piece_value(type) * popcount(position.pieces(Color::White, type) |
+                                          position.pieces(Color::Black, type));
+  }
+  return total;
+}
+}  // namespace
+
+// The static evaluation: the network's, scaled by the material left, leaning towards
+// the side that is ahead, corrected by how far off it has been in similar positions,
+// then drawn towards 0 as the fifty-move limit nears.
+int Search::corrected(const Position& position, int raw, int ply, int* correction) const {
   const auto slots = correctionSlots(position);
   const int stm = static_cast<int>(position.side_to_move());
   const int weights[5] = {params_.correction_weight, params_.correction_weight,
@@ -246,6 +256,12 @@ int Search::corrected(const Position& position, int raw, int ply) const {
              params_.correction_continuation;
   }
   int value = raw + total / kCorrectionMax;
+  if (correction) *correction = total / kCorrectionMax;
+  if (params_.material_scale != 0 || optimism_[stm] != 0) {
+    const int material = std::min(total_material(position), kFullMaterial);
+    value += raw * params_.material_scale / 1024 * (2 * material - kFullMaterial) / kFullMaterial +
+             optimism_[stm] * material / kFullMaterial;
+  }
   const int fifty = params_.fifty_scale;
   if (fifty > 0) value = value * std::max(0, fifty - position.halfmove_clock()) / fifty;
   return std::clamp(value, -kMateThreshold + 1, kMateThreshold - 1);
@@ -268,9 +284,7 @@ void Search::updateCorrection(const Position& position, int difference, int dept
 }
 
 void Search::updateCaptureHistory(Move move, int depth, bool good) {
-  int& entry = capture_history_[static_cast<int>(moved_piece(move))]
-                               [square_index(to_square(move))]
-                               [static_cast<int>(piece_type_of(captured_piece(move)))];
+  int& entry = captureHistory(move);
   const int bonus = std::min(params_.history_bonus * depth, params_.history_bonus_max);
   nudge(entry, good ? bonus : -bonus, kHistoryLimit);
 }
@@ -532,6 +546,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     }
   }
   int raw_eval = kNoEval;
+  int futility_base = 0;
 
   const int original_alpha = alpha;
   int best_score = -kScoreInfinity;
@@ -546,9 +561,17 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     if (evasions.empty()) {
       return -kScoreMate + ply;
     }
+    const bool by_history = params_.q_evasion_history != 0;
+    if (by_history) {
+      findThreats(position, ply);
+      findPawnSlot(position, ply);
+    }
     for (std::size_t i = 0; i < evasions.size(); ++i) {
       const Move move = evasions[i];
-      moves[count++] = {move, is_capture(move) ? mvv_lva(move) + 1000000 : 0};
+      const int score = is_capture(move) ? mvv_lva(move) + 1000000
+                        : by_history     ? quietHistory(position.side_to_move(), move, ply)
+                                         : 0;
+      moves[count++] = {move, score};
     }
   } else {
     raw_eval = tt_hit && tt_entry.eval != kNoEval ? tt_entry.eval : eval_for_side(position);
@@ -568,6 +591,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     }
     best_score = stand_pat;
     alpha = std::max(alpha, stand_pat);
+    futility_base = stand_pat + params_.q_futility_margin;
 
     MoveList tactical;
     generateLegalTacticalMoves(position, tactical);
@@ -586,10 +610,32 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     }
   }
 
+  constexpr int kNoLimit = 8;  // The move limits' value for "off".
+  int quiets_searched = 0;
   const bool may_extend = qdepth < params_.quiescence_max_depth - params_.q_extension_margin;
   for (int i = 0; i < count; ++i) {
     pick_best(moves, count, i);
     const Move move = moves[i].move;
+
+    if (in_check) {
+      // Once one reply to the check is safe, a few quiet ones are enough.
+      if (!full_width_ && !is_tactical(move) && best_score > -kMateThreshold &&
+          quiets_searched >= params_.q_evasion_limit && params_.q_evasion_limit < kNoLimit) {
+        continue;
+      }
+      quiets_searched += !is_tactical(move);
+    } else if (promotion_piece(move) == PieceType::None) {
+      // What the exchange wins, back out of scoreTactical().
+      const int see_score = (moves[i].score - mvv_lva(move)) / 10000;
+      const bool late = i >= params_.q_move_limit && params_.q_move_limit < kNoLimit;
+      const bool hopeless = futility_base + see_score <= alpha && !isMateScore(alpha);
+      const bool recapture = ply >= 1 && stack_[ply - 1].move != kNullMove &&
+                             to_square(move) == to_square(stack_[ply - 1].move);
+      if ((late || hopeless) && !recapture && !givesCheck(position, move)) {
+        if (hopeless) best_score = std::max(best_score, futility_base + see_score);
+        continue;
+      }
+    }
 
     int next_qdepth = qdepth + 1;
     if (may_extend) {
@@ -627,6 +673,165 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
                tt_hit && tt_entry.pv);
   }
   return best_score;
+}
+
+// Hands out a node's legal moves one at a time, best first: the hash move, captures
+// and queen promotions that do not lose material, quiet moves, and the captures
+// that do lose material. Each kind is generated and scored only when it is reached,
+// as most nodes cut off long before the end.
+class Search::MovePicker {
+ public:
+  // The hash move must be legal, or kNullMove. At the root, `root_moves` is the list
+  // to choose from.
+  MovePicker(Search& search, const Position& position, int ply, Move hash_move,
+             const std::vector<Move>* root_moves)
+      : search_(search), position_(position), ply_(ply), hash_move_(hash_move),
+        root_moves_(root_moves) {}
+
+  // All captures and queen promotions, unordered.
+  const MoveList& tactical() {
+    if (!tactical_ready_) {
+      tactical_ready_ = true;
+      if (root_moves_) {
+        for (const Move move : *root_moves_) {
+          if (is_tactical(move)) tactical_.push(move);
+        }
+      } else {
+        generateLegalNoisyMoves(position_, tactical_);
+      }
+    }
+    return tactical_;
+  }
+
+  // The next move, or kNullMove after the last.
+  Move next() {
+    see_known_ = false;
+    switch (stage_) {
+      case Stage::Hash:
+        stage_ = Stage::ScoreTactical;
+        if (hash_move_ != kNullMove) return hash_move_;
+        [[fallthrough]];
+
+      case Stage::ScoreTactical:
+        scoreTacticalMoves();
+        stage_ = Stage::Tactical;
+        [[fallthrough]];
+
+      case Stage::Tactical:
+        while (current_ < end_) {
+          pick_best(moves_, end_, current_);
+          const Move move = moves_[current_++].move;
+          const int see_score = search_.see(position_, from_square(move), to_square(move));
+          if (see_score < 0) {
+            // Kept for the end, in the space of the moves already handed out.
+            moves_[losing_++] = {move, see_score};
+            continue;
+          }
+          // For en passant see() does not look at the exchange here.
+          see_known_ = position_.piece_on(to_square(move)) != Piece::None;
+          see_score_ = see_score;
+          return move;
+        }
+        scoreQuietMoves();
+        stage_ = Stage::Quiet;
+        [[fallthrough]];
+
+      case Stage::Quiet:
+        if (current_ < end_) {
+          pick_best(moves_, end_, current_);
+          score_ = moves_[current_].score;
+          return moves_[current_++].move;
+        }
+        stage_ = Stage::Losing;
+        current_ = 0;
+        [[fallthrough]];
+
+      case Stage::Losing:
+        if (current_ < losing_) {
+          see_known_ = true;
+          see_score_ = moves_[current_].score;
+          return moves_[current_++].move;
+        }
+    }
+    return kNullMove;
+  }
+
+  // The history score of the last move handed out, if it was a quiet one that is
+  // not the hash move.
+  int quietScore() const { return score_; }
+  // see() of the last move handed out, worked out only if it is not known yet.
+  int seeOf(Move move) const {
+    return see_known_ ? see_score_
+                      : search_.see(position_, from_square(move), to_square(move), true);
+  }
+
+ private:
+  enum class Stage { Hash, ScoreTactical, Tactical, Quiet, Losing };
+
+  void scoreTacticalMoves() {
+    const MoveList& list = tactical();
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      const Move move = list[i];
+      if (move == hash_move_) continue;
+      int score;
+      if (is_capture(move)) {
+        // By the piece taken, adjusted by how such captures have done.
+        score = piece_value(piece_type_of(captured_piece(move))) * 160 -
+                piece_value(piece_type_of(moved_piece(move))) +
+                (promotion_piece(move) == PieceType::Queen ? 128000 : 0) +
+                4 * search_.captureHistory(move);
+      } else {
+        score = scoreTactical(move, 0);
+      }
+      moves_[end_++] = {move, score};
+    }
+  }
+
+  void scoreQuietMoves() {
+    MoveList list;
+    if (root_moves_) {
+      for (const Move move : *root_moves_) {
+        if (!is_tactical(move)) list.push(move);
+      }
+    } else {
+      generateLegalQuietMoves(position_, list);
+    }
+    if (hash_move_ == kNullMove || is_tactical(hash_move_)) search_.findThreats(position_, ply_);
+    const Color us = position_.side_to_move();
+    current_ = end_ = losing_;
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      if (list[i] == hash_move_) continue;
+      moves_[end_++] = {list[i], search_.quietHistory(us, list[i], ply_)};
+    }
+  }
+
+  Search& search_;
+  const Position& position_;
+  const int ply_;
+  const Move hash_move_;
+  const std::vector<Move>* const root_moves_;
+  Stage stage_ = Stage::Hash;
+  bool tactical_ready_ = false;
+  bool see_known_ = false;
+  int see_score_ = 0;
+  int score_ = 0;
+  int current_ = 0;
+  int end_ = 0;
+  int losing_ = 0;  // Losing captures so far, at the start of moves_.
+  MoveList tactical_;
+  ScoredMove moves_[MoveList::kCapacity];
+};
+
+void Search::findPawnSlot(const Position& position, int ply) {
+  const std::uint64_t pawns =
+      (position.pieces(Color::White, PieceType::Pawn) * 0x9e3779b97f4a7c15ULL) ^
+      (position.pieces(Color::Black, PieceType::Pawn) * 0xc2b2ae3d27d4eb4fULL);
+  stack_[ply].pawn_slot = static_cast<int>((pawns ^ (pawns >> 32)) % kPawnHistorySize);
+}
+
+void Search::findThreats(const Position& position, int ply) {
+  stack_[ply].threats =
+      params_.history_threats ? attackedBy(position, opposite(position.side_to_move())) : 0;
 }
 
 int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
@@ -689,24 +894,14 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     --new_depth;
   }
 
-  MoveList legal_moves;
-  const auto generate = [&] {
-    if (root) {
-      for (const Move move : root_moves_) legal_moves.push(move);
-    } else {
-      generateLegalMoves(position, legal_moves);
-    }
-  };
   // Mate on the hundredth ply still counts, so this has to look at the moves.
-  const bool fifty_moves = !root && position.halfmove_clock() >= 100;
-  if (in_check || fifty_moves) {
-    generate();
-    if (legal_moves.empty()) {
-      return in_check ? -kScoreMate + ply : kScoreDraw;
+  if (!root && position.halfmove_clock() >= 100) {
+    if (in_check) {
+      MoveList evasions;
+      generateLegalMoves(position, evasions);
+      if (evasions.empty()) return -kScoreMate + ply;
     }
-    if (fifty_moves) {
-      return kScoreDraw;
-    }
+    return kScoreDraw;
   }
 
   // The hash table keeps the raw evaluation; the correction is applied fresh.
@@ -714,9 +909,10 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   if (!in_check && excluded == kNullMove) {
     raw_eval = tt_hit && tt_entry.eval != kNoEval ? tt_entry.eval : eval_for_side(position);
   }
+  int correction = 0;  // A big one marks a position that is hard to judge.
   const int static_eval = in_check                ? 0
                           : excluded != kNullMove ? stack_[ply].static_eval
-                                                  : corrected(position, raw_eval, ply);
+                                                  : corrected(position, raw_eval, ply, &correction);
   stack_[ply].static_eval = static_eval;
   const bool improving = !in_check && ply >= 2 && static_eval > stack_[ply - 2].static_eval;
 
@@ -745,10 +941,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       --new_depth;
     }
   }
-  const std::uint64_t pawns =
-      (position.pieces(Color::White, PieceType::Pawn) * 0x9e3779b97f4a7c15ULL) ^
-      (position.pieces(Color::Black, PieceType::Pawn) * 0xc2b2ae3d27d4eb4fULL);
-  stack_[ply].pawn_slot = static_cast<int>((pawns ^ (pawns >> 32)) % kPawnHistorySize);
+  findPawnSlot(position, ply);
 
   // Shortcuts that give up on a position without looking at all its moves.
   const bool may_shortcut = !full_width_ && !in_check && !pv_node && excluded == kNullMove;
@@ -803,22 +996,21 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     }
   }
 
-  if (legal_moves.empty()) {
-    generate();
-    if (legal_moves.empty()) {
-      return kScoreDraw;
-    }
-  }
-
-  const bool hash_move_legal = hash_move != kNullMove && contains(legal_moves, hash_move);
-  stack_[ply].threats = params_.history_threats ? attackedBy(position, opposite(us)) : 0;
+  // Another position's move can turn up here if two share a hash key.
+  const bool hash_move_legal =
+      hash_move != kNullMove &&
+      (root ? std::find(root_moves_.begin(), root_moves_.end(), hash_move) != root_moves_.end()
+            : isLegalMove(position, hash_move));
+  MovePicker picker(*this, position, ply, hash_move_legal ? hash_move : kNullMove,
+                    root ? &root_moves_ : nullptr);
 
   // ProbCut: if a good capture beats beta by a margin at reduced depth, trust it.
   if (may_shortcut && depth >= 5 && !isMateScore(beta)) {
     constexpr int kProbcutReduction = 4;
     const int probcut_beta = beta + params_.probcut_margin;
-    for (std::size_t i = 0; i < legal_moves.size(); ++i) {
-      const Move move = legal_moves[i];
+    const MoveList& tactical = picker.tactical();
+    for (std::size_t i = 0; i < tactical.size(); ++i) {
+      const Move move = tactical[i];
       if (!is_capture(move) ||
           see(position, from_square(move), to_square(move)) < probcut_beta - static_eval) {
         continue;
@@ -875,43 +1067,17 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     }
   }
 
-  ScoredMove moves[MoveList::kCapacity];
-  const int count = static_cast<int>(legal_moves.size());
-  for (int i = 0; i < count; ++i) {
-    const Move move = legal_moves[i];
-    int score;
-    if (move == hash_move) {
-      score = kHashMoveScore;
-    } else if (is_tactical(move)) {
-      const int see_score = see(position, from_square(move), to_square(move));
-      if (is_capture(move)) {
-        // By the piece taken, adjusted by how such captures have done.
-        score = piece_value(piece_type_of(captured_piece(move))) * 160 -
-                piece_value(piece_type_of(moved_piece(move))) +
-                (promotion_piece(move) == PieceType::Queen ? 128000 : 0) +
-                4 * capture_history_[static_cast<int>(moved_piece(move))]
-                                    [square_index(to_square(move))]
-                                    [static_cast<int>(piece_type_of(captured_piece(move)))];
-      } else {
-        score = scoreTactical(move, see_score);
-      }
-      // Those that lose material come after the quiet moves.
-      score += see_score < 0 ? -kTacticalScore : kTacticalScore;
-    } else {
-      score = quietHistory(us, move, ply);
-    }
-    moves[i] = {move, score};
-  }
-
   const int original_alpha = alpha;
   int best_score = -kScoreInfinity;
   Move best_move = kNullMove;
   int move_number = 0;  // Not counting the hash move.
   MoveList quiets_tried, captures_tried;
 
-  for (int i = 0; i < count; ++i) {
-    pick_best(moves, count, i);
-    const Move move = moves[i].move;
+  // The quiet histories are updated by threat, so a quiet hash move needs them now;
+  // otherwise they are found when the quiet moves come up.
+  if (hash_move_legal && !is_tactical(hash_move)) findThreats(position, ply);
+
+  for (Move move = picker.next(); move != kNullMove; move = picker.next()) {
     if (move == excluded) continue;
     const bool is_hash_move = move == hash_move;
     if (!is_hash_move) ++move_number;
@@ -927,19 +1093,26 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     if (may_reduce && !is_capture(move) && !pv_node && have_safe_move) {
       int move_limit = params_.lmp_base + params_.lmp_depth_sq_coeff * depth * depth;
       if (!improving) move_limit /= 2;
-      const int futility_margin = params_.futility_margin_per_depth * std::max(1, new_depth);
+      const int history = picker.quietScore();
+      move_limit += history * params_.lmp_history / 65536;
+      const int futility_margin = params_.futility_margin_per_depth * std::max(1, new_depth) +
+                                  history * params_.futility_history / 8192;
       prune = move_number > move_limit ||
               (new_depth <= 3 && static_eval + futility_margin < alpha) ||
               // History pruning: quiet moves that have kept failing.
               (depth <= params_.hist_prune_depth &&
-               moves[i].score < -params_.hist_prune_margin * depth);
+               history < -params_.hist_prune_margin * depth);
     }
     // SEE pruning: skip moves that lose material outright near the leaves.
     if (!prune && !root && !full_width_ && !in_check && !is_hash_move &&
         have_safe_move && depth <= 8 && promotion_piece(move) == PieceType::None) {
-      const int threshold = is_capture(move) ? -params_.see_capture_margin * depth
-                                             : -params_.see_quiet_margin * depth * depth;
-      prune = see(position, from_square(move), to_square(move), true) < threshold;
+      // A good history allows a bigger loss, a bad one less, but never none at all.
+      const int threshold = std::min(
+          0, is_capture(move) ? -params_.see_capture_margin * depth -
+                                    captureHistory(move) * params_.see_capture_history / 8192
+                              : -params_.see_quiet_margin * depth * depth -
+                                    picker.quietScore() * params_.see_history / 8192);
+      prune = picker.seeOf(move) < threshold;
     }
     int reduction = 0;
     int fine_reduction = 0;  // In 1024ths of a ply.
@@ -955,11 +1128,9 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
         fine_reduction += params_.lmr_tt_capture;
       }
       if (ply + 1 < kMaxPly && stack_[ply + 1].cutoffs > 2) fine_reduction += params_.lmr_cutoffs;
+      fine_reduction -= std::min(std::abs(correction), 100) * params_.lmr_correction;
       if (is_capture(move)) {
-        const int history = capture_history_[static_cast<int>(moved_piece(move))]
-                                            [square_index(to_square(move))]
-                                            [static_cast<int>(piece_type_of(captured_piece(move)))];
-        fine_reduction -= 1024 + history / 8;
+        fine_reduction -= 1024 + captureHistory(move) / 8;
       } else {
         fine_reduction -= quietHistory(us, move, ply) * 1024 / params_.lmr_history_divisor;
       }
@@ -1000,6 +1171,11 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
         if (full_depth > move_depth - reduction) {
           score = -negamax(position, full_depth, -alpha - 1, -alpha, ply + 1, true,
                            !cut_node);
+        }
+        // It did better than its place in the order suggested.
+        if (!aborted_ && !is_tactical(move)) {
+          const int bonus = std::min(params_.history_bonus * depth, params_.history_bonus_max);
+          updateContinuation(move, bonus * params_.lmr_research_bonus / 1024, ply);
         }
       }
       if (score > alpha && score < beta) {
@@ -1045,7 +1221,8 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   }
 
   if (best_score == -kScoreInfinity) {
-    return alpha;  // The excluded move was the only one.
+    if (excluded != kNullMove) return alpha;  // The excluded move was the only one.
+    return in_check ? -kScoreMate + ply : kScoreDraw;
   }
 
   const BoundType bound = best_score >= beta            ? BoundType::Lower
@@ -1149,6 +1326,11 @@ Move Search::iterate(Position& position, const SearchLimits& limits, int first_d
   for (int depth = first_depth; depth <= std::min(limits.max_depth, kMaxDepth); ++depth) {
     root_depth_ = depth;
     root_raised_ = kNullMove;
+    const int lean = depth == first_depth
+                         ? 0
+                         : params_.optimism * prev_score / (std::abs(prev_score) + 70);
+    optimism_[static_cast<int>(position.side_to_move())] = lean;
+    optimism_[static_cast<int>(opposite(position.side_to_move()))] = -lean;
     const auto search_root = [&](int alpha, int beta) {
       return negamax(position, depth, alpha, beta, 0, false, false);
     };
@@ -1248,9 +1430,7 @@ std::vector<Move> Search::getPV(const Position& position) const {
       move = tt_entry.bestMove;
     }
 
-    MoveList legal_moves;
-    generateLegalMoves(current, legal_moves);
-    if (move == kNullMove || !contains(legal_moves, move)) {
+    if (move == kNullMove || !isLegalMove(current, move)) {
       break;
     }
 

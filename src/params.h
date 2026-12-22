@@ -71,6 +71,32 @@ struct SearchParams {
   int q_see_margin = 0;             // Quiescence skips captures losing more than this.
   int fifty_scale = 200;            // Evaluation times (fifty_scale - halfmove clock) / fifty_scale (off at the maximum).
 
+  // A second group, not yet tuned here: the starting values are the tuned ones of
+  // Stockfish, Reckless and PlentyChess (22 December 2026), converted to Aurora's
+  // centipawns and history sizes.
+  // Quiescence: captures searched before only promotions, recaptures and checks are
+  // left, and quiet replies to a check searched once one of them is safe (8 = off).
+  int q_move_limit = 2;
+  int q_evasion_limit = 1;
+  int q_evasion_history = 1;    // Order the quiet replies to a check by history (0 = off).
+  int q_futility_margin = 100;  // Skip captures that end up this far short of alpha (off at the maximum).
+  // Late move reductions: less where the evaluation has been wrong, in 1024ths of a
+  // ply per centipawn of correction, and the share (/1024) of the usual history bonus
+  // given when a reduced move does better than expected (0 = off).
+  int lmr_correction = 12;
+  int lmr_research_bonus = 850;
+  // History in the other pruning rules, each per 8192 of history: centipawns, moves
+  // in eighths, and centipawns for quiet moves and for captures (0 = off).
+  int futility_history = 120;
+  int lmp_history = 5;
+  int see_history = 200;
+  int see_capture_history = 200;
+  // Evaluation: up with a lot of material and down with little, by this share (/1024)
+  // at the extremes; and a lean, in centipawns at most, towards the side that the
+  // last iteration found to be ahead (0 = off).
+  int material_scale = 120;
+  int optimism = 16;
+
   int delta_margin = 445;
   int quiescence_max_depth = 14;
   int q_check_extension = 1;

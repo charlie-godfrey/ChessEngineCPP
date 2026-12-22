@@ -21,12 +21,16 @@ enum class GenType {
   Captures,  // captures, capture-promotions and en passant
   Quiets,    // everything else, including push-promotions and castling
   All,
-  Tactical   // captures, en passant and queen promotions only
+  Tactical,  // captures, en passant and queen promotions only
+  Noisy,     // every capture and capture-promotion, and queen promotions
+  Rest       // exactly what Noisy leaves out
 };
 
-constexpr bool wants_captures(GenType type) { return type != GenType::Quiets; }
+constexpr bool wants_captures(GenType type) {
+  return type != GenType::Quiets && type != GenType::Rest;
+}
 constexpr bool wants_quiets(GenType type) {
-  return type == GenType::Quiets || type == GenType::All;
+  return type == GenType::Quiets || type == GenType::All || type == GenType::Rest;
 }
 
 // Restrictions that turn pseudo-legal generation into legal generation. The
@@ -43,8 +47,10 @@ struct LegalMask {
 
 template <GenType Type>
 void push_promotions(MoveList& moves, Square from, Square to, Piece moved, Piece captured) {
-  moves.push(make_move(from, to, moved, captured, PieceType::Queen));
-  if constexpr (Type != GenType::Tactical) {
+  if constexpr (Type != GenType::Rest) {
+    moves.push(make_move(from, to, moved, captured, PieceType::Queen));
+  }
+  if (Type != GenType::Tactical && (Type != GenType::Noisy || captured != Piece::None)) {
     moves.push(make_move(from, to, moved, captured, PieceType::Rook));
     moves.push(make_move(from, to, moved, captured, PieceType::Bishop));
     moves.push(make_move(from, to, moved, captured, PieceType::Knight));
@@ -220,7 +226,7 @@ template <GenType Type>
 Bitboard target_squares(const Position& position, Color us) {
   if constexpr (Type == GenType::All) {
     return ~position.occ(us);
-  } else if constexpr (Type == GenType::Quiets) {
+  } else if constexpr (wants_quiets(Type)) {
     return ~position.occ_all();
   } else {
     return position.occ(opposite(us));
@@ -499,6 +505,96 @@ void generateLegalMoves(const Position& position, MoveList& moves) {
 
 void generateLegalTacticalMoves(const Position& position, MoveList& moves) {
   generate_legal<GenType::Tactical>(position, moves);
+}
+
+void generateLegalNoisyMoves(const Position& position, MoveList& moves) {
+  generate_legal<GenType::Noisy>(position, moves);
+}
+
+void generateLegalQuietMoves(const Position& position, MoveList& moves) {
+  generate_legal<GenType::Rest>(position, moves);
+}
+
+bool isLegalMove(const Position& position, Move move) {
+  const Color us = position.side_to_move();
+  const Color them = opposite(us);
+  const Square from = from_square(move);
+  const Square to = to_square(move);
+  const Piece moved = moved_piece(move);
+  const Piece captured = captured_piece(move);
+  const PieceType promotion = promotion_piece(move);
+  const MoveFlags flags = move_flags(move);
+  if (static_cast<int>(moved) >= static_cast<int>(Piece::None) || color_of(moved) != us ||
+      position.piece_on(from) != moved ||
+      move != make_move(from, to, moved, captured, promotion, flags)) {
+    return false;
+  }
+  const Bitboard to_bb = square_bb(to);
+  const Bitboard occ = position.occ_all();
+  const Square king_sq = position.king_square(us);
+  const int from_idx = square_index(from);
+  const int to_idx = square_index(to);
+  const PieceType type = piece_type_of(moved);
+
+  if (flags == MoveFlags::EnPassant) {
+    return type == PieceType::Pawn && promotion == PieceType::None &&
+           to == position.ep_square() && captured == make_piece(them, PieceType::Pawn) &&
+           (attacks::PawnAtt[static_cast<int>(us)][from_idx] & to_bb) &&
+           en_passant_is_legal(position, us, move, king_sq);
+  }
+  if (flags == MoveFlags::Castle) {
+    bool legal = false;
+    for_each_castle(position, us, [&](Move castle, const CastlePath& path) {
+      legal |= castle == move && !position.isSquareAttacked(from, them, occ) &&
+               !position.isSquareAttacked(path.passes_over, them, occ) &&
+               !position.isSquareAttacked(path.to, them, occ);
+    });
+    return legal;
+  }
+
+  if (position.piece_on(to) != captured || (captured != Piece::None && color_of(captured) != them)) {
+    return false;
+  }
+  if (type == PieceType::Pawn) {
+    const bool white = us == Color::White;
+    const bool promotes = (to_bb & (white ? Rank8Mask : Rank1Mask)) != 0;
+    if (promotes != (promotion != PieceType::None) ||
+        (promotes && static_cast<int>(promotion) >= static_cast<int>(PieceType::King))) {
+      return false;
+    }
+    const int up = white ? 8 : -8;
+    if (flags == MoveFlags::DoublePush) {
+      if (captured != Piece::None || to_idx != from_idx + 2 * up ||
+          !(square_bb(from) & (white ? kRank2 : kRank7)) || ((occ >> (from_idx + up)) & 1)) {
+        return false;
+      }
+    } else if (flags != MoveFlags::None) {
+      return false;
+    } else if (captured == Piece::None ? to_idx != from_idx + up
+                                       : !(attacks::PawnAtt[static_cast<int>(us)][from_idx] & to_bb)) {
+      return false;
+    }
+  } else {
+    if (flags != MoveFlags::None || promotion != PieceType::None) {
+      return false;
+    }
+    Bitboard reach = 0;
+    switch (type) {
+      case PieceType::Knight: reach = attacks::KnightAtt[from_idx]; break;
+      case PieceType::Bishop: reach = magic::bishopAttacks(from_idx, occ); break;
+      case PieceType::Rook: reach = magic::rookAttacks(from_idx, occ); break;
+      case PieceType::Queen: reach = magic::queenAttacks(from_idx, occ); break;
+      default: reach = attacks::KingAtt[from_idx]; break;
+    }
+    if (!(reach & to_bb)) {
+      return false;
+    }
+    if (type == PieceType::King) {
+      return !position.isSquareAttacked(to, them, occ & ~square_bb(from));
+    }
+  }
+  // The king must be safe once the piece has moved, except from what it took.
+  return (position.attackersTo(king_sq, them, (occ & ~square_bb(from)) | to_bb) & ~to_bb) == 0;
 }
 
 bool givesCheck(const Position& position, Move move) {

@@ -185,12 +185,16 @@ class Search {
   // and zugzwang.
   bool full_width_ = false;
   int root_depth_ = 0;  // Of the current iteration.
+  // Added to each side's evaluation: see SearchParams::optimism.
+  std::array<int, 2> optimism_{};
   // Set once this search must unwind. Scores returned after that are meaningless
   // and must not reach the hash table or the move-ordering tables.
   bool aborted_ = false;
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> pondering_{false};
   std::atomic<Clock::rep> clock_start_{0};
+
+  class MovePicker;
 
   int negamax(Position& position, int depth, int alpha, int beta, int ply,
               bool allow_null, bool cut_node);
@@ -206,6 +210,7 @@ class Search {
   // Every square `color` attacks.
   Bitboard attackedBy(const Position& position, Color color) const;
   int threatIndex(Move move, int ply) const;
+  void findThreats(const Position& position, int ply);  // Into the stack.
   // Material won by the move and the exchanges that follow on its square.
   // Quiet moves count only when quiet_too is set; otherwise they score 0.
   int see(const Position& position, Square from, Square to, bool quiet_too = false) const;
@@ -215,10 +220,17 @@ class Search {
   void startNewSearch();
   void buildLmrTable();
   void updateQuietHistories(Color color, Move move, int bonus, int ply);
+  void updateContinuation(Move move, int bonus, int ply);
+  int& captureHistory(Move move) {
+    return capture_history_[static_cast<int>(moved_piece(move))][square_index(to_square(move))]
+                           [static_cast<int>(piece_type_of(captured_piece(move)))];
+  }
+  void findPawnSlot(const Position& position, int ply);  // Into the stack.
   int quietHistory(Color color, Move move, int ply) const;
   std::array<std::size_t, 5> correctionSlots(const Position& position) const;
   int evaluateCorrected(const Position& position, int ply) const;
-  int corrected(const Position& position, int raw, int ply) const;
+  // `correction`, if given, is set to the learned part of the change.
+  int corrected(const Position& position, int raw, int ply, int* correction = nullptr) const;
   void updateCorrection(const Position& position, int difference, int depth, int ply);
   void updateCaptureHistory(Move move, int depth, bool good);
   void updateCutoffTables(Color color, Move move, int depth, int ply);
