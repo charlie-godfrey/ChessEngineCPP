@@ -1,5 +1,6 @@
 #pragma once
 
+#include "large_pages.h"
 #include "move.h"
 #include "params.h"
 #include "position.h"
@@ -144,11 +145,11 @@ class Search {
 
   // How good a quiet move [piece][to] was after an earlier move [piece][to].
   using PieceTo = std::array<std::array<std::int16_t, 64>, 12>;
-  std::vector<std::array<PieceTo, 64>> continuation_;
+  LargePageVector<std::array<PieceTo, 64>> continuation_;
 
   // How good a quiet move [piece][to] was with this pawn structure.
   static constexpr std::size_t kPawnHistorySize = 1024;
-  std::vector<PieceTo> pawn_history_;
+  LargePageVector<PieceTo> pawn_history_;
 
   // How far off the static evaluation has been, by side to move and by features
   // of the position: the pawns, White's pieces, Black's pieces, the minor pieces
@@ -156,7 +157,7 @@ class Search {
   static constexpr std::size_t kCorrectionSize = 16384;
   static constexpr int kCorrectionMax = 1024;
   using CorrectionTable = std::array<std::array<std::int16_t, kCorrectionSize>, 2>;
-  std::vector<CorrectionTable> correction_;
+  LargePageVector<CorrectionTable> correction_;
   // The same by the move that led here: [side to move][piece][to].
   std::array<std::array<std::array<std::int16_t, 64>, 12>, 2> continuation_correction_{};
 

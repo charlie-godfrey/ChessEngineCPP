@@ -42,9 +42,14 @@ find_package(Threads REQUIRED)
 
 # The default network is compiled into the engine.
 set(AURORA_NETWORK_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/default_network.cpp)
+set(AURORA_INCBIN OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  set(AURORA_INCBIN ON)
+endif()
 add_custom_command(
   OUTPUT ${AURORA_NETWORK_SOURCE}
   COMMAND ${CMAKE_COMMAND} -DINPUT=${AURORA_NETWORK} -DOUTPUT=${AURORA_NETWORK_SOURCE}
+          -DINCBIN=${AURORA_INCBIN}
           -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
   DEPENDS ${AURORA_NETWORK} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
   VERBATIM

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <memory>
 
 namespace aurora {
 
@@ -27,7 +28,9 @@ void TranspositionTable::resize(std::size_t mb) {
   }
   // Free the old table first so a resize never needs both in memory.
   buckets_.reset();
-  buckets_ = std::make_unique<Bucket[]>(buckets);
+  Bucket* memory = static_cast<Bucket*>(allocateLargePages(buckets * sizeof(Bucket)));
+  std::uninitialized_value_construct_n(memory, buckets);
+  buckets_.reset(memory);
   num_buckets_ = buckets;
   index_mask_ = buckets - 1;
   generation_ = 0;

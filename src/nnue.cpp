@@ -1,6 +1,7 @@
 #include "nnue.h"
 
 #include "bitboard.h"
+#include "large_pages.h"
 #include "position.h"
 
 #include <algorithm>
@@ -51,7 +52,7 @@ struct Network {
 constexpr int kMaxScore = 20000;
 
 bool g_enabled = false;
-std::unique_ptr<const Network> g_network;
+LargePagePtr<const Network> g_network;
 std::uint32_t g_network_id = 0;  // Bumped by every successful load; 0 = none.
 
 const Side& weights_for(int perspective, int view, Piece piece, Square square) {
@@ -223,25 +224,27 @@ const Accumulator& current_accumulator(const Position& position, NnueState& stat
   return stack[last];
 }
 
-// Bit k is set when values[k] > 0, for the 64 values from `values`.
-std::uint64_t positiveMask(const std::int16_t* values) {
+// Bit k is set when first[k] and second[k] are both positive, for 64 values of each.
+std::uint64_t bothPositive(const std::int16_t* first, const std::int16_t* second) {
 #if defined(__AVX2__)
-  std::uint64_t mask = 0;
-  const __m256i zero = _mm256_setzero_si256();
-  for (int k = 0; k < 64; k += 32) {
-    const __m256i low = _mm256_cmpgt_epi16(
-        _mm256_load_si256(reinterpret_cast<const __m256i*>(values + k)), zero);
-    const __m256i high = _mm256_cmpgt_epi16(
-        _mm256_load_si256(reinterpret_cast<const __m256i*>(values + k + 16)), zero);
-    // Packing to bytes interleaves the two halves by 128-bit lane; put them back.
-    const __m256i bytes = _mm256_permute4x64_epi64(_mm256_packs_epi16(low, high), 0xd8);
-    mask |= static_cast<std::uint64_t>(static_cast<std::uint32_t>(_mm256_movemask_epi8(bytes)))
-            << k;
-  }
-  return mask;
+  const auto smaller = [&](int k) {
+    return _mm256_min_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(first + k)),
+                            _mm256_load_si256(reinterpret_cast<const __m256i*>(second + k)));
+  };
+  const auto half = [&](int k) {
+    // Packing to bytes saturates, so it keeps the sign, and interleaves the two halves
+    // by 128-bit lane; put them back.
+    const __m256i bytes =
+        _mm256_permute4x64_epi64(_mm256_packs_epi16(smaller(k), smaller(k + 16)), 0xd8);
+    return static_cast<std::uint32_t>(
+        _mm256_movemask_epi8(_mm256_cmpgt_epi8(bytes, _mm256_setzero_si256())));
+  };
+  return static_cast<std::uint64_t>(half(32)) << 32 | half(0);
 #else
   std::uint64_t mask = 0;
-  for (int k = 0; k < 64; ++k) mask |= static_cast<std::uint64_t>(values[k] > 0) << k;
+  for (int k = 0; k < 64; ++k) {
+    mask |= static_cast<std::uint64_t>(first[k] > 0 && second[k] > 0) << k;
+  }
   return mask;
 #endif
 }
@@ -269,8 +272,7 @@ constexpr int kHalf = kAccDim / 2;
 int listActive(const Side& values, std::uint16_t* inputs) {
   int count = 0;
   for (int block = 0; block < kHalf; block += 64) {
-    const std::uint64_t mask =
-        positiveMask(values.data() + block) & positiveMask(values.data() + kHalf + block);
+    const std::uint64_t mask = bothPositive(values.data() + block, values.data() + kHalf + block);
     for (std::uint64_t rest = mask; rest; rest &= ~(std::uint64_t{0xff} << (std::countr_zero(rest) & ~7))) {
       const int byte = std::countr_zero(rest) >> 3;
       const unsigned bits = static_cast<unsigned>(mask >> (8 * byte)) & 0xff;
@@ -384,7 +386,7 @@ namespace detail {
 bool g_active = false;
 
 // Generated from networks/aurora.nnue by cmake/embed.cmake.
-extern const unsigned char kDefaultNetwork[];
+extern const unsigned char* const kDefaultNetwork;
 extern const std::size_t kDefaultNetworkSize;
 }
 
@@ -408,7 +410,7 @@ bool load(std::istream& in) {
   }
 
   // Read into a separate network and only swap it in once it is complete.
-  auto network = std::make_unique<Network>();
+  LargePagePtr<Network> network(new (allocateLargePages(sizeof(Network))) Network());
   const auto read = [&in](void* data, std::size_t bytes) {
     in.read(static_cast<char*>(data), static_cast<std::streamsize>(bytes));
   };
@@ -515,6 +517,18 @@ void push(NnueState& state, const Delta& delta, const Position& position) {
   next.delta = delta;
   next.view = {static_cast<std::uint8_t>(white_view), static_cast<std::uint8_t>(black_view)};
   next.computed = {false, false};
+#if defined(__GNUC__) || defined(__clang__)
+  // The position is probably evaluated soon: start fetching the weights that takes.
+  for (int p = 0; p < 2; ++p) {
+    const auto fetch = [&](const Delta::Change& change) {
+      const char* row = reinterpret_cast<const char*>(
+          weights_for(p, next.view[p], change.piece, change.square).data());
+      for (std::size_t at = 0; at < sizeof(Side); at += 64) __builtin_prefetch(row + at, 0, 2);
+    };
+    for (int i = 0; i < delta.added_count; ++i) fetch(delta.added[i]);
+    for (int i = 0; i < delta.removed_count; ++i) fetch(delta.removed[i]);
+  }
+#endif
 }
 
 void pop(NnueState& state) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "large_pages.h"
 #include "move.h"
 #include "types.h"
 #include "zobrist.h"
@@ -92,7 +93,7 @@ class TranspositionTable {
   static_assert(sizeof(Bucket) == 64);
   static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
 
-  std::unique_ptr<Bucket[]> buckets_;
+  LargePagePtr<Bucket[]> buckets_;
   std::size_t num_buckets_ = 0;
   std::size_t index_mask_ = 0;
   std::uint8_t generation_ = 0;
