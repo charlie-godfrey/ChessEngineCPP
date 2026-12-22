@@ -7,7 +7,8 @@
 // one line of UCI moves per opening) or else from eight random moves. --only picks
 // the parameters to tune; the rest keep their starting values. The values saved
 // at the end are the average over the last part of the run (--average), which
-// smooths out the random wandering of the final steps.
+// smooths out the random wandering of the final steps. An interrupted run continues
+// with --skip, the number of pairs it had finished, and --params, its output.
 #include "evaluate.h"
 #include "movegen.h"
 #include "nnue.h"
@@ -38,7 +39,8 @@ struct Options {
   std::uint64_t nodes = 8000;
   int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
   std::uint32_t seed = 1;
-  double rate = 0.5;  // Size of the first steps, in parameter steps per decisive pair.
+  double rate = 0.5;  // First moves, in tenths of a parameter step per game won by.
+  int skip = 0;  // Pairs already played by an interrupted run; give its --out as --params.
   std::string params;  // Starting point; the built-in values if empty.
   std::string out = "spsa_params.json";
   std::string book;     // Openings, one line of UCI moves each.
@@ -154,10 +156,11 @@ bool parse(int argc, char** argv, Options& options) {
     else if (arg == "--out") options.out = value;
     else if (arg == "--book") options.book = value;
     else if (arg == "--only") options.only = value;
+    else if (arg == "--skip") options.skip = std::atoi(value);
     else if (arg == "--average") options.average = std::atof(value);
     else return false;
   }
-  return options.pairs > 0 && options.nodes > 0 && options.threads > 0 &&
+  return options.skip >= 0 && options.skip < options.pairs && options.nodes > 0 && options.threads > 0 &&
          options.average >= 0.0 && options.average <= 1.0;
 }
 
@@ -168,7 +171,7 @@ int main(int argc, char** argv) {
   if (!parse(argc, argv, options)) {
     std::cerr << "Usage: spsa [--pairs 10000] [--nodes 8000] [--threads N] [--rate 0.5]\n"
                  "            [--params start.json] [--out spsa_params.json] [--seed N]\n"
-                 "            [--book openings.uci] [--only name,name,...] [--average 0.25]\n";
+                 "            [--book openings.uci] [--only name,name,...] [--average 0.25] [--skip 0]\n";
     return 1;
   }
   EngineParams start;
@@ -216,8 +219,8 @@ int main(int argc, char** argv) {
   int summed = 0;
 
   std::mutex mutex;
-  int started = 0;
-  int finished = 0;
+  int started = options.skip;
+  int finished = options.skip;
   int draws = 0;
 
   // The usual SPSA schedules: perturbations shrink slowly, steps faster.
@@ -292,7 +295,7 @@ int main(int argc, char** argv) {
         ++summed;
       }
       if (finished % std::max(1, options.pairs / 40) == 0 || finished == options.pairs) {
-        std::cout << finished << " pairs (" << 100 * draws / finished << "% level):";
+        std::cout << finished << " pairs (" << 100 * draws / (finished - options.skip) << "% level):";
         for (std::size_t i = 0; i < tuned.size(); ++i) {
           std::cout << " " << tuned[i].name << "=" << std::lround(value[i]);
         }
