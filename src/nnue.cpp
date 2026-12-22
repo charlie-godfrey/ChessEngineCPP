@@ -42,6 +42,9 @@ struct Network {
   std::array<std::array<float, kL2>, kOutputBuckets> output_weights;
   std::array<float, kOutputBuckets> output_bias;
   std::array<std::uint8_t, kPositionKinds> head;  // Output head of each kind of position.
+  // Inputs addActive() may sum in int32 before converting: as many as this
+  // network's largest hidden weight allows without overflow (at least 2).
+  int flush_inputs = 2;
 };
 
 // Far beyond any real evaluation, and safely below the mate scores.
@@ -61,6 +64,37 @@ int view_of(const Position& position, int perspective) {
   return kingView(perspective, square_index(position.king_square(static_cast<Color>(perspective))));
 }
 
+// dst = src + the sum of `adds` - the sum of `subs`, a block at a time so that each
+// value is loaded and stored once however many pieces change. int16 arithmetic
+// wraps, so the result does not depend on the order. dst may be src.
+void update(const std::int16_t* src, std::int16_t* dst, const std::int16_t* const* adds,
+            int add_count, const std::int16_t* const* subs, int sub_count) {
+#if defined(__AVX2__)
+  constexpr int kRegs = 16;
+  constexpr int kBlock = kRegs * 16;
+  static_assert(kAccDim % kBlock == 0);
+  const auto at = [](const std::int16_t* p) { return reinterpret_cast<const __m256i*>(p); };
+  for (int b = 0; b < kAccDim; b += kBlock) {
+    __m256i r[kRegs];
+    for (int k = 0; k < kRegs; ++k) r[k] = _mm256_loadu_si256(at(src + b + 16 * k));
+    for (int a = 0; a < add_count; ++a) {
+      for (int k = 0; k < kRegs; ++k) r[k] = _mm256_add_epi16(r[k], _mm256_loadu_si256(at(adds[a] + b + 16 * k)));
+    }
+    for (int a = 0; a < sub_count; ++a) {
+      for (int k = 0; k < kRegs; ++k) r[k] = _mm256_sub_epi16(r[k], _mm256_loadu_si256(at(subs[a] + b + 16 * k)));
+    }
+    for (int k = 0; k < kRegs; ++k) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + b + 16 * k), r[k]);
+  }
+#else
+  for (int i = 0; i < kAccDim; ++i) {
+    std::uint16_t v = static_cast<std::uint16_t>(src[i]);
+    for (int a = 0; a < add_count; ++a) v = static_cast<std::uint16_t>(v + adds[a][i]);
+    for (int a = 0; a < sub_count; ++a) v = static_cast<std::uint16_t>(v - subs[a][i]);
+    dst[i] = static_cast<std::int16_t>(v);
+  }
+#endif
+}
+
 // Builds a side's accumulator from the cached one for its king view, adding and
 // removing only the pieces that differ, and leaves the result in the cache.
 void refresh(const Position& position, NnueState& state, Accumulator& acc, int perspective) {
@@ -78,6 +112,10 @@ void refresh(const Position& position, NnueState& state, Accumulator& acc, int p
   const int view = acc.view[perspective];
   RefreshCache::Entry& entry = cache->entries[perspective][view];
   Side& values = entry.values;
+  const std::int16_t* adds[32];
+  const std::int16_t* subs[32];
+  int add_count = 0;
+  int sub_count = 0;
   for (int color = 0; color < 2; ++color) {
     for (int type = 0; type < 6; ++type) {
       const Bitboard now =
@@ -88,16 +126,25 @@ void refresh(const Position& position, NnueState& state, Accumulator& acc, int p
       Bitboard removed = before & ~now;
       while (added) {
         const Square square = static_cast<Square>(pop_lsb(added));
-        const Side& weights = weights_for(perspective, view, piece, square);
-        for (int i = 0; i < kAccDim; ++i) values[i] = static_cast<std::int16_t>(values[i] + weights[i]);
+        adds[add_count++] = weights_for(perspective, view, piece, square).data();
+        if (add_count == 32) {
+          update(values.data(), values.data(), adds, add_count, subs, 0);
+          add_count = 0;
+        }
       }
       while (removed) {
         const Square square = static_cast<Square>(pop_lsb(removed));
-        const Side& weights = weights_for(perspective, view, piece, square);
-        for (int i = 0; i < kAccDim; ++i) values[i] = static_cast<std::int16_t>(values[i] - weights[i]);
+        subs[sub_count++] = weights_for(perspective, view, piece, square).data();
+        if (sub_count == 32) {
+          update(values.data(), values.data(), adds, 0, subs, sub_count);
+          sub_count = 0;
+        }
       }
       before = now;
     }
+  }
+  if (add_count + sub_count > 0) {
+    update(values.data(), values.data(), adds, add_count, subs, sub_count);
   }
   acc.values[perspective] = values;
   acc.computed[perspective] = true;
@@ -116,23 +163,15 @@ void apply(const Delta& delta, bool backwards, const Accumulator& from, Accumula
   const Side& source = from.values[perspective];
   Side& values = to.values[perspective];
   // Every move adds and removes at least one piece.
-  const Side& plus = weights_for(perspective, view, added[0].piece, added[0].square);
-  const Side& minus = weights_for(perspective, view, removed[0].piece, removed[0].square);
-  for (int i = 0; i < kAccDim; ++i) {
-    values[i] = static_cast<std::int16_t>(source[i] + plus[i] - minus[i]);
+  const std::int16_t* plus[2];
+  const std::int16_t* minus[2];
+  for (int i = 0; i < added_count; ++i) {
+    plus[i] = weights_for(perspective, view, added[i].piece, added[i].square).data();
   }
-  if (added_count > 1) {
-    const Side& weights = weights_for(perspective, view, added[1].piece, added[1].square);
-    for (int i = 0; i < kAccDim; ++i) {
-      values[i] = static_cast<std::int16_t>(values[i] + weights[i]);
-    }
+  for (int i = 0; i < removed_count; ++i) {
+    minus[i] = weights_for(perspective, view, removed[i].piece, removed[i].square).data();
   }
-  if (removed_count > 1) {
-    const Side& weights = weights_for(perspective, view, removed[1].piece, removed[1].square);
-    for (int i = 0; i < kAccDim; ++i) {
-      values[i] = static_cast<std::int16_t>(values[i] - weights[i]);
-    }
-  }
+  update(source.data(), values.data(), plus, added_count, minus, removed_count);
   to.computed[perspective] = true;
 }
 
@@ -260,7 +299,57 @@ void addActive(const std::uint16_t* inputs, int count, const Side& values,
     const int product = std::min<int>(values[i], kQA) * std::min<int>(values[i + kHalf], kQA);
     return static_cast<float>(product) * kScale;
   };
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__)
+  // Two inputs at a time in integers: each activation becomes a 16-bit value
+  // (the product of two clamped values, rounded to 1/32), so one madd multiplies
+  // a pair of inputs by their weights for 8 units at once. Exact apart from the
+  // rounding of each activation to half a unit of kQA * kQA (thousandths of a cp).
+  // The int32 sums go to float every flush_inputs inputs, which the loader sets
+  // from the network's largest hidden weight so that they cannot overflow.
+  (void)activation;
+  constexpr int kShift = 1;
+  static_assert(((kQA * kQA + 1) >> kShift) <= 32767);
+  const int flush = g_network->flush_inputs;
+  constexpr float kIntScale = static_cast<float>(1 << kShift) * kScale;
+  const auto act = [&](int i) {
+    const int product = std::min<int>(values[i], kQA) * std::min<int>(values[i + kHalf], kQA);
+    return (product + (1 << (kShift - 1))) >> kShift;
+  };
+  const auto row = [&](int i) {
+    return _mm256_load_si256(reinterpret_cast<const __m256i*>(weights[i].data()));
+  };
+  __m256 total[2] = {_mm256_loadu_ps(z.data()), _mm256_loadu_ps(z.data() + 8)};
+  const __m256 scale = _mm256_set1_ps(kIntScale);
+  int k = 0;
+  while (k < count) {
+    // Units 0-3 and 8-11 in `lo`, 4-7 and 12-15 in `hi` (unpack works per 128-bit lane).
+    __m256i lo = _mm256_setzero_si256();
+    __m256i hi = _mm256_setzero_si256();
+    const int end = std::min(count, k + flush);
+    for (; k + 1 < end; k += 2) {
+      const int a0 = act(inputs[k]);
+      const int a1 = act(inputs[k + 1]);
+      const __m256i pair = _mm256_set1_epi32(static_cast<int>((static_cast<unsigned>(a1) << 16) | static_cast<unsigned>(a0)));
+      const __m256i w0 = row(inputs[k]);
+      const __m256i w1 = row(inputs[k + 1]);
+      lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(w0, w1), pair));
+      hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(w0, w1), pair));
+    }
+    if (k < end) {  // An odd one left: pair it with a zero activation.
+      const __m256i pair = _mm256_set1_epi32(act(inputs[k]));
+      const __m256i w0 = row(inputs[k]);
+      lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(w0, w0), pair));
+      hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(w0, w0), pair));
+      ++k;
+    }
+    const __m256i first = _mm256_permute2x128_si256(lo, hi, 0x20);   // units 0-7
+    const __m256i second = _mm256_permute2x128_si256(lo, hi, 0x31);  // units 8-15
+    total[0] = _mm256_add_ps(total[0], _mm256_mul_ps(_mm256_cvtepi32_ps(first), scale));
+    total[1] = _mm256_add_ps(total[1], _mm256_mul_ps(_mm256_cvtepi32_ps(second), scale));
+  }
+  _mm256_storeu_ps(z.data(), total[0]);
+  _mm256_storeu_ps(z.data() + 8, total[1]);
+#elif defined(__AVX2__) && defined(__FMA__)
   const auto low = [](__m256i w) {
     return _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(w)));
   };
@@ -325,6 +414,7 @@ bool load(std::istream& in) {
   };
   read(network->feature_weights.data(), sizeof(network->feature_weights));
   read(network->feature_bias.data(), sizeof(network->feature_bias));
+  constexpr long long kMaxActivation = (static_cast<long long>(kQA) * kQA + 1) >> 1;
   // Stored unit by unit as int16; turned around and into floats here.
   std::vector<std::int16_t> hidden(static_cast<std::size_t>(kOutputBuckets) * kHidden * kAccDim);
   read(hidden.data(), hidden.size() * sizeof(hidden[0]));
@@ -363,6 +453,13 @@ bool load(std::istream& in) {
             hidden[(static_cast<std::size_t>(b) * kHidden + j) * kAccDim + i];
       }
     }
+  }
+  {
+    long long largest = 1;
+    for (const std::int16_t w : hidden) largest = std::max<long long>(largest, std::abs(static_cast<int>(w)));
+    // Each pair adds at most 2 * kMaxActivation * largest to an int32 sum.
+    const long long pairs = ((1LL << 31) - 1) / (2 * kMaxActivation * largest);
+    network->flush_inputs = static_cast<int>(std::clamp<long long>(2 * pairs, 2, 1 << 20));
   }
   const auto finite = [](const auto& values) {
     return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });
