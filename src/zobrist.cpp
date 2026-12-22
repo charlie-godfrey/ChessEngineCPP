@@ -7,6 +7,7 @@
 namespace aurora::zobrist {
 
 PieceTable piece{};
+std::array<std::array<ZobristKey, 64>, 13> by_piece{};
 std::array<ZobristKey, 16> castling{};
 std::array<ZobristKey, 8> ep_file{};
 ZobristKey side = 0;
@@ -35,6 +36,7 @@ void init_zobrist() {
     for (int type = 0; type < 6; ++type) {
       for (int sq = 0; sq < 64; ++sq) {
         piece[color][type][sq] = splitmix64(seed);
+        by_piece[color * 6 + type][sq] = piece[color][type][sq];
       }
     }
   }

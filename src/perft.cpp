@@ -16,9 +16,18 @@ std::uint64_t perft(Position& position, int depth) {
   std::uint64_t nodes = 0;
   MoveList moves;
   generateLegalMoves(position, moves);
+  if (depth == 1) {
+    // Still plays every move, so perft keeps timing make and unmake.
+    for (std::size_t i = 0; i < moves.size(); ++i) {
+      Undo undo;
+      doMove(position, moves[i], undo);
+      undoMove(position, moves[i], undo);
+    }
+    return moves.size();
+  }
   for (std::size_t i = 0; i < moves.size(); ++i) {
     const Move move = moves[i];
-    Undo undo{};
+    Undo undo;
     doMove(position, move, undo);
     nodes += perft(position, depth - 1);
     undoMove(position, move, undo);

@@ -44,8 +44,7 @@ constexpr RookMove castling_rook(Square king_to) {
 }
 
 inline ZobristKey piece_key(Piece piece, Square square) {
-  return zobrist::piece[static_cast<int>(color_of(piece))]
-                       [static_cast<int>(piece_type_of(piece))][square_index(square)];
+  return zobrist::by_piece[static_cast<int>(piece)][square_index(square)];
 }
 
 }  // namespace
@@ -56,16 +55,15 @@ void doMove(Position& position, Move move, Undo& undo) {
   const MoveFlags flags = move_flags(move);
   const Color us = position.side_to_move_;
   const Piece moving = position.piece_on(from);
-  const bool is_pawn = piece_type_of(moving) == PieceType::Pawn;
   const PieceType promotion = promotion_piece(move);
   const Piece placed = promotion != PieceType::None ? make_piece(us, promotion) : moving;
+  const bool en_passant = any_flag(flags, MoveFlags::EnPassant);
 
   // Where a captured piece would stand: the target square, except en passant.
   const Square captured_square =
-      any_flag(flags, MoveFlags::EnPassant)
-          ? static_cast<Square>(square_index(to) + (us == Color::White ? -8 : 8))
-          : to;
-  undo.captured = position.piece_on(captured_square);
+      en_passant ? static_cast<Square>(square_index(to) + (us == Color::White ? -8 : 8)) : to;
+  const Piece captured = position.piece_on(captured_square);
+  undo.captured = captured;
   undo.captured_square = captured_square;
   undo.castling_rights = position.castling_rights_;
   undo.ep_square = position.ep_square_;
@@ -73,58 +71,66 @@ void doMove(Position& position, Move move, Undo& undo) {
   undo.plies_since_null = position.plies_since_null_;
   undo.key = position.key_;
 
-  nnue::Delta delta;
   ZobristKey key = position.key_ ^ zobrist::side;
-
   if (position.ep_square_ != Square::None) {
-    key ^= zobrist::ep_file[file_index(file_of(position.ep_square_))];
+    key ^= zobrist::ep_file[square_index(position.ep_square_) & 7];
     position.ep_square_ = Square::None;
   }
 
-  if (undo.captured != Piece::None) {
+  if (captured != Piece::None) {
     position.remove_piece(captured_square);
-    key ^= piece_key(undo.captured, captured_square);
-    delta.remove(undo.captured, captured_square);
+    key ^= piece_key(captured, captured_square);
   }
-
-  position.remove_piece(from);
-  position.put_piece(to, placed);
+  if (placed == moving) {
+    position.move_piece(from, to, moving);
+  } else {
+    position.remove_piece(from);
+    position.put_piece(to, placed);
+  }
   key ^= piece_key(moving, from) ^ piece_key(placed, to);
-  delta.remove(moving, from);
-  delta.add(placed, to);
 
-  if (any_flag(flags, MoveFlags::Castle)) {
+  const bool castle = any_flag(flags, MoveFlags::Castle);
+  if (castle) {
     const RookMove rook_move = castling_rook(to);
     const Piece rook = make_piece(us, PieceType::Rook);
-    position.remove_piece(rook_move.from);
-    position.put_piece(rook_move.to, rook);
+    position.move_piece(rook_move.from, rook_move.to, rook);
     key ^= piece_key(rook, rook_move.from) ^ piece_key(rook, rook_move.to);
-    delta.remove(rook, rook_move.from);
-    delta.add(rook, rook_move.to);
   }
 
   if (any_flag(flags, MoveFlags::DoublePush)) {
     position.ep_square_ =
         static_cast<Square>(square_index(to) + (us == Color::White ? -8 : 8));
-    key ^= zobrist::ep_file[file_index(file_of(position.ep_square_))];
+    key ^= zobrist::ep_file[square_index(to) & 7];
   }
 
-  key ^= zobrist::castling[position.castling_rights_];
-  position.castling_rights_ &=
-      kCastlingMasks[square_index(from)] & kCastlingMasks[square_index(to)];
-  key ^= zobrist::castling[position.castling_rights_];
+  const std::uint8_t rights = position.castling_rights_ &
+                              kCastlingMasks[square_index(from)] & kCastlingMasks[square_index(to)];
+  if (rights != position.castling_rights_) {
+    key ^= zobrist::castling[position.castling_rights_] ^ zobrist::castling[rights];
+    position.castling_rights_ = rights;
+  }
 
-  position.halfmove_clock_ =
-      (is_pawn || undo.captured != Piece::None) ? 0 : position.halfmove_clock_ + 1;
+  const bool is_pawn = moving == Piece::WhitePawn || moving == Piece::BlackPawn;
+  position.halfmove_clock_ = (is_pawn || captured != Piece::None) ? 0 : position.halfmove_clock_ + 1;
   ++position.plies_since_null_;
-  if (us == Color::Black) {
-    ++position.fullmove_number_;
-  }
+  position.fullmove_number_ += static_cast<int>(us);  // after Black's move
   position.side_to_move_ = opposite(us);
   position.key_ = key;
 
   undo.nnue_pushed = nnue::enabled();
   if (undo.nnue_pushed) {
+    nnue::Delta delta;
+    if (captured != Piece::None) {
+      delta.remove(captured, captured_square);
+    }
+    delta.remove(moving, from);
+    delta.add(placed, to);
+    if (castle) {
+      const RookMove rook_move = castling_rook(to);
+      const Piece rook = make_piece(us, PieceType::Rook);
+      delta.remove(rook, rook_move.from);
+      delta.add(rook, rook_move.to);
+    }
     nnue::push(position.nnue_state_, delta, position);
   }
 
@@ -135,25 +141,23 @@ void undoMove(Position& position, Move move, const Undo& undo) {
   const Square from = from_square(move);
   const Square to = to_square(move);
   const Color us = opposite(position.side_to_move_);
-  const Piece moving = promotion_piece(move) != PieceType::None
-                           ? make_piece(us, PieceType::Pawn)
-                           : position.piece_on(to);
 
-  position.remove_piece(to);
-  position.put_piece(from, moving);
+  if (promotion_piece(move) != PieceType::None) {
+    position.remove_piece(to);
+    position.put_piece(from, make_piece(us, PieceType::Pawn));
+  } else {
+    position.move_piece(to, from, position.piece_on(to));
+  }
   if (undo.captured != Piece::None) {
     position.put_piece(undo.captured_square, undo.captured);
   }
   if (any_flag(move_flags(move), MoveFlags::Castle)) {
     const RookMove rook_move = castling_rook(to);
-    position.remove_piece(rook_move.to);
-    position.put_piece(rook_move.from, make_piece(us, PieceType::Rook));
+    position.move_piece(rook_move.to, rook_move.from, make_piece(us, PieceType::Rook));
   }
 
   position.side_to_move_ = us;
-  if (us == Color::Black) {
-    --position.fullmove_number_;
-  }
+  position.fullmove_number_ -= static_cast<int>(us);
   position.castling_rights_ = undo.castling_rights;
   position.ep_square_ = undo.ep_square;
   position.halfmove_clock_ = undo.halfmove_clock;
@@ -174,7 +178,7 @@ void doNullMove(Position& position, Undo& undo) {
 
   position.key_ ^= zobrist::side;
   if (position.ep_square_ != Square::None) {
-    position.key_ ^= zobrist::ep_file[file_index(file_of(position.ep_square_))];
+    position.key_ ^= zobrist::ep_file[square_index(position.ep_square_) & 7];
     position.ep_square_ = Square::None;
   }
   position.plies_since_null_ = 0;

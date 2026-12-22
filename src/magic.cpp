@@ -4,12 +4,13 @@
 
 namespace aurora::magic {
 
-std::array<Bitboard, 64> RookMask{};
-std::array<Bitboard, 64> BishopMask{};
-std::array<std::uint8_t, 64> RookShift{};
-std::array<std::uint8_t, 64> BishopShift{};
-std::array<std::array<Bitboard, 4096>, 64> RookTable{};
-std::array<std::array<Bitboard, 512>, 64> BishopTable{};
+// Rook and bishop masks have 102400 and 5248 subsets in all.
+std::array<Bitboard, 102400> RookAttacks{};
+std::array<Bitboard, 5248> BishopAttacks{};
+std::array<Entry, 64> RookEntries{};
+std::array<Bitboard, 64> RookRays{};
+std::array<Bitboard, 64> BishopRays{};
+std::array<Entry, 64> BishopEntries{};
 
 std::array<U64, 64> RookMagic = {
   0x2080034000152080ULL,
@@ -235,53 +236,48 @@ static Bitboard bishop_attacks(int sq, Bitboard occ) {
   return attacks;
 }
 
+namespace {
+
+std::size_t table_index(const Entry& entry, Bitboard subset) {
+#if defined(__BMI2__)
+  return _pext_u64(subset, entry.mask);
+#else
+  return (subset * entry.magic) >> entry.shift;
+#endif
+}
+
+template <typename Mask, typename Attacks>
+void fill(std::array<Entry, 64>& entries, Bitboard* table, const std::array<U64, 64>& magics,
+          Mask mask_of, Attacks attacks_of) {
+  std::size_t offset = 0;
+  for (int sq = 0; sq < 64; ++sq) {
+    Entry& entry = entries[sq];
+    entry.mask = mask_of(sq);
+    entry.magic = magics[sq];
+    const int bits = std::popcount(entry.mask);
+    entry.shift = static_cast<unsigned>(64 - bits);
+    entry.attacks = table + offset;
+    Bitboard subset = 0;
+    do {
+      table[offset + table_index(entry, subset)] = attacks_of(sq, subset);
+      subset = (subset - entry.mask) & entry.mask;
+    } while (subset);
+    offset += std::size_t{1} << bits;
+  }
+}
+
+}  // namespace
+
 void init_magic() {
   if (ready) {
     return;
   }
-
+  fill(RookEntries, RookAttacks.data(), RookMagic, rook_mask, rook_attacks);
+  fill(BishopEntries, BishopAttacks.data(), BishopMagic, bishop_mask, bishop_attacks);
   for (int sq = 0; sq < 64; ++sq) {
-    const Bitboard rmask = rook_mask(sq);
-    const Bitboard bmask = bishop_mask(sq);
-    RookMask[sq] = rmask;
-    BishopMask[sq] = bmask;
-
-    const int rbits = std::popcount(rmask);
-    const int bbits = std::popcount(bmask);
-    RookShift[sq] = static_cast<std::uint8_t>(64 - rbits);
-    BishopShift[sq] = static_cast<std::uint8_t>(64 - bbits);
-
-    const int rcount = 1 << rbits;
-    const int bcount = 1 << bbits;
-
-    for (int i = 0; i < rcount; ++i) {
-      RookTable[sq][i] = 0;
-    }
-    for (int i = 0; i < bcount; ++i) {
-      BishopTable[sq][i] = 0;
-    }
-
-    Bitboard subset = 0;
-    while (true) {
-      const std::uint64_t rindex = (subset * RookMagic[sq]) >> RookShift[sq];
-      RookTable[sq][rindex] = rook_attacks(sq, subset);
-      if (subset == rmask) {
-        break;
-      }
-      subset = (subset - rmask) & rmask;
-    }
-
-    subset = 0;
-    while (true) {
-      const std::uint64_t bindex = (subset * BishopMagic[sq]) >> BishopShift[sq];
-      BishopTable[sq][bindex] = bishop_attacks(sq, subset);
-      if (subset == bmask) {
-        break;
-      }
-      subset = (subset - bmask) & bmask;
-    }
+    RookRays[sq] = rook_attacks(sq, 0);
+    BishopRays[sq] = bishop_attacks(sq, 0);
   }
-
   ready = true;
 }
 

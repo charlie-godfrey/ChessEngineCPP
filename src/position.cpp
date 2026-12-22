@@ -107,9 +107,7 @@ Position::Position() {
 }
 
 void Position::clear() {
-  for (auto& color : pieces_) {
-    color.fill(0);
-  }
+  by_piece_.fill(0);
   occ_.fill(0);
   occ_all_ = 0;
   piece_on_.fill(Piece::None);
@@ -348,7 +346,7 @@ ZobristKey Position::compute_key() const {
 
   for (int color = 0; color < 2; ++color) {
     for (int type = 0; type < 6; ++type) {
-      Bitboard bb = pieces_[color][type];
+      Bitboard bb = by_piece_[color * 6 + type];
       while (bb) {
         const int sq = pop_lsb(bb);
         key ^= zobrist::piece[color][type][sq];
@@ -377,8 +375,8 @@ bool Position::verify() const {
   Bitboard occ_black = 0;
 
   for (int type = 0; type < 6; ++type) {
-    occ_white |= pieces_[0][type];
-    occ_black |= pieces_[1][type];
+    occ_white |= by_piece_[type];
+    occ_black |= by_piece_[6 + type];
   }
 
   if (occ_white != occ_[0] || occ_black != occ_[1]) {
@@ -402,14 +400,14 @@ bool Position::verify() const {
       if (color == Color::None || type == PieceType::None) {
         return false;
       }
-      if ((pieces_[static_cast<int>(color)][static_cast<int>(type)] & mask) == 0) {
+      if ((by_piece_[static_cast<int>(piece)] & mask) == 0) {
         return false;
       }
     }
   }
 
   for (int color = 0; color < 2; ++color) {
-    if (pieces_[color][static_cast<int>(PieceType::King)] != square_bb(king_sq_[color])) {
+    if (by_piece_[color * 6 + static_cast<int>(PieceType::King)] != square_bb(king_sq_[color])) {
       return false;
     }
   }
@@ -423,7 +421,7 @@ bool Position::verify() const {
 
 bool Position::isSquareAttacked(Square square, Color byColor, Bitboard occ) const {
   const int sq = square_index(square);
-  const auto& by = pieces_[static_cast<int>(byColor)];
+  const Bitboard* by = by_piece_.data() + static_cast<int>(byColor) * 6;
   const Bitboard queens = by[static_cast<int>(PieceType::Queen)];
   return (attacks::KnightAtt[sq] & by[static_cast<int>(PieceType::Knight)]) ||
          (attacks::PawnAtt[static_cast<int>(opposite(byColor))][sq] &
@@ -435,7 +433,7 @@ bool Position::isSquareAttacked(Square square, Color byColor, Bitboard occ) cons
 
 Bitboard Position::attackersTo(Square square, Color byColor, Bitboard occ) const {
   const int sq = square_index(square);
-  const auto& by = pieces_[static_cast<int>(byColor)];
+  const Bitboard* by = by_piece_.data() + static_cast<int>(byColor) * 6;
   const Bitboard queens = by[static_cast<int>(PieceType::Queen)];
   return (attacks::KnightAtt[sq] & by[static_cast<int>(PieceType::Knight)]) |
          (attacks::PawnAtt[static_cast<int>(opposite(byColor))][sq] &

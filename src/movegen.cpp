@@ -51,75 +51,168 @@ void push_promotions(MoveList& moves, Square from, Square to, Piece moved, Piece
   }
 }
 
-// Every pawn move except en passant, which has its own legality rules.
+constexpr Bitboard kRank2 = Rank1Mask << 8;
+constexpr Bitboard kRank3 = Rank1Mask << 16;
+constexpr Bitboard kRank6 = Rank8Mask >> 16;
+constexpr Bitboard kRank7 = Rank8Mask >> 8;
+
+constexpr Move kNoCapture = static_cast<Move>(Piece::None) << CapturedShift;
+
+// Quiet moves whose origin is `delta` squares behind each target.
+inline void push_shifted(MoveList& moves, Bitboard targets, int delta, Move base) {
+  while (targets) {
+    const int to = pop_lsb(targets);
+    moves.push(base | kNoCapture | static_cast<Move>(to - delta) |
+               (static_cast<Move>(to) << ToShift));
+  }
+}
+
+inline void push_shifted_captures(const Position& position, MoveList& moves, Bitboard targets,
+                                  int delta, Move base) {
+  while (targets) {
+    const int to = pop_lsb(targets);
+    moves.push(base | static_cast<Move>(to - delta) | (static_cast<Move>(to) << ToShift) |
+               (static_cast<Move>(position.piece_on(static_cast<Square>(to))) << CapturedShift));
+  }
+}
+
+// One pawn at a time; only used for pinned pawns, which may move along the pin.
 template <GenType Type, Color Us>
-void generate_pawn_moves(const Position& position, MoveList& moves, const LegalMask& mask) {
+void generate_single_pawn(const Position& position, MoveList& moves, int from, Bitboard allowed) {
   constexpr bool white = Us == Color::White;
   constexpr Color them = white ? Color::Black : Color::White;
   constexpr Piece moved = white ? Piece::WhitePawn : Piece::BlackPawn;
   constexpr Bitboard last_rank = white ? Rank8Mask : Rank1Mask;
-  constexpr Bitboard start_rank = white ? (Rank1Mask << 8) : (Rank8Mask >> 8);
-
-  const Bitboard enemies = position.occ(them);
+  constexpr Bitboard start_rank = white ? kRank2 : kRank7;
   const Bitboard empty = ~position.occ_all();
+  const Square from_sq = static_cast<Square>(from);
+  const Bitboard from_bb = 1ULL << from;
 
-  Bitboard pawns = position.pieces(Us, PieceType::Pawn);
-  while (pawns) {
-    const int from = pop_lsb(pawns);
-    const Square from_sq = static_cast<Square>(from);
-    const Bitboard from_bb = 1ULL << from;
-    const Bitboard allowed = mask.allowed(from);
-
-    if constexpr (wants_captures(Type)) {
-      Bitboard targets = attacks::PawnAtt[static_cast<int>(Us)][from] & enemies & allowed;
-      while (targets) {
-        const Square to = static_cast<Square>(pop_lsb(targets));
-        const Piece captured = position.piece_on(to);
-        if (square_bb(to) & last_rank) {
-          push_promotions<Type>(moves, from_sq, to, moved, captured);
-        } else {
-          moves.push(make_move(from_sq, to, moved, captured));
-        }
+  if constexpr (wants_captures(Type)) {
+    Bitboard targets = attacks::PawnAtt[static_cast<int>(Us)][from] & position.occ(them) & allowed;
+    while (targets) {
+      const Square to = static_cast<Square>(pop_lsb(targets));
+      const Piece captured = position.piece_on(to);
+      if (square_bb(to) & last_rank) {
+        push_promotions<Type>(moves, from_sq, to, moved, captured);
+      } else {
+        moves.push(make_move(from_sq, to, moved, captured));
       }
     }
-
-    const Bitboard push = (white ? shift_north(from_bb) : shift_south(from_bb)) & empty;
-    if (!push) {
-      continue;
-    }
-    const Square push_sq = static_cast<Square>(white ? from + 8 : from - 8);
-    if (push & last_rank) {
-      if constexpr (Type != GenType::Captures) {
-        if (push & allowed) {
-          push_promotions<Type>(moves, from_sq, push_sq, moved, Piece::None);
-        }
-      }
-      continue;
-    }
-    if constexpr (wants_quiets(Type)) {
+  }
+  const Bitboard push = (white ? shift_north(from_bb) : shift_south(from_bb)) & empty;
+  if (!push) {
+    return;
+  }
+  const Square push_sq = static_cast<Square>(white ? from + 8 : from - 8);
+  if (push & last_rank) {
+    if constexpr (Type != GenType::Captures) {
       if (push & allowed) {
-        moves.push(make_move(from_sq, push_sq, moved));
+        push_promotions<Type>(moves, from_sq, push_sq, moved, Piece::None);
       }
-      if (from_bb & start_rank) {
-        const Bitboard twice = (white ? shift_north(push) : shift_south(push)) & empty;
-        if (twice & allowed) {
-          moves.push(make_move(from_sq,
-                               static_cast<Square>(white ? from + 16 : from - 16),
-                               moved,
-                               Piece::None,
-                               PieceType::None,
-                               MoveFlags::DoublePush));
-        }
+    }
+    return;
+  }
+  if constexpr (wants_quiets(Type)) {
+    if (push & allowed) {
+      moves.push(make_move(from_sq, push_sq, moved));
+    }
+    if (from_bb & start_rank) {
+      const Bitboard twice = (white ? shift_north(push) : shift_south(push)) & empty;
+      if (twice & allowed) {
+        moves.push(make_move(from_sq, static_cast<Square>(white ? from + 16 : from - 16), moved,
+                             Piece::None, PieceType::None, MoveFlags::DoublePush));
       }
     }
   }
 }
 
+// Every pawn move except en passant, which has its own legality rules. Unpinned
+// pawns are generated a whole set at a time.
+template <GenType Type, Color Us>
+void generate_pawn_moves(const Position& position, MoveList& moves, const LegalMask& mask) {
+  constexpr bool white = Us == Color::White;
+  constexpr Color them = white ? Color::Black : Color::White;
+  constexpr Piece moved = white ? Piece::WhitePawn : Piece::BlackPawn;
+  constexpr int up = white ? 8 : -8;
+  constexpr Bitboard about_to_promote = white ? kRank7 : kRank2;
+  constexpr Bitboard after_one_push = white ? kRank3 : kRank6;
+  constexpr Move base = static_cast<Move>(moved) << MovedShift;
+  const auto forward = [](Bitboard bb) { return white ? bb << 8 : bb >> 8; };
+  // Captures towards the a-file and towards the h-file.
+  const auto west = [](Bitboard bb) { return white ? (bb & ~FileAMask) << 7 : (bb & ~FileAMask) >> 9; };
+  const auto east = [](Bitboard bb) { return white ? (bb & ~FileHMask) << 9 : (bb & ~FileHMask) >> 7; };
+  constexpr int west_delta = white ? 7 : -9;
+  constexpr int east_delta = white ? 9 : -7;
+
+  const Bitboard all_pawns = position.pieces(moved);
+  const Bitboard pawns = all_pawns & ~mask.pinned;
+  const Bitboard empty = ~position.occ_all();
+  const Bitboard enemies = position.occ(them) & mask.targets;
+  const Bitboard normal = pawns & ~about_to_promote;
+  const Bitboard promoting = pawns & about_to_promote;
+
+  if constexpr (wants_captures(Type)) {
+    push_shifted_captures(position, moves, west(normal) & enemies, west_delta, base);
+    push_shifted_captures(position, moves, east(normal) & enemies, east_delta, base);
+    if (promoting) {
+      Bitboard targets = west(promoting) & enemies;
+      while (targets) {
+        const int to = pop_lsb(targets);
+        push_promotions<Type>(moves, static_cast<Square>(to - west_delta), static_cast<Square>(to),
+                              moved, position.piece_on(static_cast<Square>(to)));
+      }
+      targets = east(promoting) & enemies;
+      while (targets) {
+        const int to = pop_lsb(targets);
+        push_promotions<Type>(moves, static_cast<Square>(to - east_delta), static_cast<Square>(to),
+                              moved, position.piece_on(static_cast<Square>(to)));
+      }
+    }
+  }
+  if constexpr (Type != GenType::Captures) {
+    if (promoting) {
+      Bitboard targets = forward(promoting) & empty & mask.targets;
+      while (targets) {
+        const int to = pop_lsb(targets);
+        push_promotions<Type>(moves, static_cast<Square>(to - up), static_cast<Square>(to), moved,
+                              Piece::None);
+      }
+    }
+  }
+  if constexpr (wants_quiets(Type)) {
+    const Bitboard single = forward(normal) & empty;
+    const Bitboard twice = forward(single & after_one_push) & empty & mask.targets;
+    push_shifted(moves, single & mask.targets, up, base);
+    push_shifted(moves, twice, 2 * up,
+                 base | (static_cast<Move>(MoveFlags::DoublePush) << FlagsShift));
+  }
+
+  Bitboard pinned = all_pawns & mask.pinned;
+  while (pinned) {
+    const int from = pop_lsb(pinned);
+    generate_single_pawn<Type, Us>(position, moves, from, mask.allowed(from));
+  }
+}
+
+// Moves from one square to each target; captures look up what they take.
+template <GenType Type>
 inline void push_targets(const Position& position, MoveList& moves, int from, Piece moved,
-                         Bitboard targets) {
-  while (targets) {
-    const Square to = static_cast<Square>(pop_lsb(targets));
-    moves.push(make_move(static_cast<Square>(from), to, moved, position.piece_on(to)));
+                         Bitboard targets, Bitboard enemies) {
+  const Move base = static_cast<Move>(from) | (static_cast<Move>(moved) << MovedShift);
+  if constexpr (wants_captures(Type)) {
+    Bitboard captures = targets & enemies;
+    while (captures) {
+      const int to = pop_lsb(captures);
+      moves.push(base | (static_cast<Move>(to) << ToShift) |
+                 (static_cast<Move>(position.piece_on(static_cast<Square>(to))) << CapturedShift));
+    }
+  }
+  if constexpr (wants_quiets(Type)) {
+    Bitboard quiets = targets & ~enemies;
+    while (quiets) {
+      moves.push(base | kNoCapture | (static_cast<Move>(pop_lsb(quiets)) << ToShift));
+    }
   }
 }
 
@@ -136,16 +229,27 @@ Bitboard target_squares(const Position& position, Color us) {
 
 template <GenType Type, Color Us>
 void generate_piece_moves(const Position& position, MoveList& moves, const LegalMask& mask) {
+  constexpr Color them = Us == Color::White ? Color::Black : Color::White;
   const Bitboard occ = position.occ_all();
-  const Bitboard squares = target_squares<Type>(position, Us);
+  const Bitboard squares = target_squares<Type>(position, Us) & mask.targets;
+  const Bitboard enemies = position.occ(them);
 
   const auto generate = [&](PieceType type, auto attacks_from) {
     const Piece moved = make_piece(Us, type);
-    Bitboard pieces = position.pieces(Us, type);
+    const Bitboard all = position.pieces(moved);
+    Bitboard pieces = all & ~mask.pinned;
     while (pieces) {
       const int from = pop_lsb(pieces);
-      push_targets(position, moves, from, moved,
-                   attacks_from(from) & squares & mask.allowed(from));
+      push_targets<Type>(position, moves, from, moved, attacks_from(from) & squares, enemies);
+    }
+    // A pinned knight can never move.
+    if (type != PieceType::Knight) {
+      Bitboard pinned = all & mask.pinned;
+      while (pinned) {
+        const int from = pop_lsb(pinned);
+        push_targets<Type>(position, moves, from, moved,
+                           attacks_from(from) & squares & LineBB[mask.king_sq][from], enemies);
+      }
     }
   };
 
@@ -223,8 +327,9 @@ void generate_pseudo(const Position& position, MoveList& moves) {
   const Bitboard king = position.pieces(Us, PieceType::King);
   if (king) {
     const int from = lsb_index(king);
-    push_targets(position, moves, from, make_piece(Us, PieceType::King),
-                 attacks::KingAtt[from] & target_squares<Type>(position, Us));
+    push_targets<Type>(position, moves, from, make_piece(Us, PieceType::King),
+                       attacks::KingAtt[from] & target_squares<Type>(position, Us),
+                       position.occ(opposite(Us)));
   }
   if constexpr (wants_quiets(Type)) {
     for_each_castle(position, Us, [&](Move move, const CastlePath&) { moves.push(move); });
@@ -240,26 +345,6 @@ void generate_pseudo(const Position& position, MoveList& moves) {
   }
 }
 
-// Pieces of `us` that shield their own king from an enemy slider.
-Bitboard pinned_pieces(const Position& position, Color us, int king_sq) {
-  const Color them = opposite(us);
-  const Bitboard queens = position.pieces(them, PieceType::Queen);
-  // Sliders that would attack the king if our pieces were not in the way.
-  const Bitboard enemies = position.occ(them);
-  Bitboard snipers =
-      (magic::rookAttacks(king_sq, enemies) & (position.pieces(them, PieceType::Rook) | queens)) |
-      (magic::bishopAttacks(king_sq, enemies) & (position.pieces(them, PieceType::Bishop) | queens));
-
-  Bitboard pinned = 0;
-  while (snipers) {
-    const Bitboard blockers = BetweenBB[king_sq][pop_lsb(snipers)] & position.occ_all();
-    if (blockers && !(blockers & (blockers - 1))) {
-      pinned |= blockers;
-    }
-  }
-  return pinned;
-}
-
 // En passant removes two pawns from a line at once, so test the resulting board.
 bool en_passant_is_legal(const Position& position, Color us, Move move, Square king_sq) {
   const Square to = to_square(move);
@@ -269,20 +354,79 @@ bool en_passant_is_legal(const Position& position, Color us, Move move, Square k
   return (position.attackersTo(king_sq, opposite(us), occ) & ~captured) == 0;
 }
 
+// The enemy pieces that attack squares, gathered once per generation.
+template <Color Us>
+struct Threats {
+  static constexpr Color them = Us == Color::White ? Color::Black : Color::White;
+  Bitboard knights, pawns, king, diagonal, straight;
+
+  explicit Threats(const Position& position)
+      : knights(position.pieces(them, PieceType::Knight)),
+        pawns(position.pieces(them, PieceType::Pawn)),
+        king(position.pieces(them, PieceType::King)),
+        diagonal(position.pieces(them, PieceType::Bishop) | position.pieces(them, PieceType::Queen)),
+        straight(position.pieces(them, PieceType::Rook) | position.pieces(them, PieceType::Queen)) {}
+
+  // Whether an enemy slider attacks the square. Sliders are looked up only when
+  // one shares a line with it.
+  bool slides_to(int sq, Bitboard occ) const {
+    return ((magic::BishopRays[sq] & diagonal) && (magic::bishopAttacks(sq, occ) & diagonal)) ||
+           ((magic::RookRays[sq] & straight) && (magic::rookAttacks(sq, occ) & straight));
+  }
+};
+
 template <GenType Type, Color Us>
 void generate_legal(const Position& position, MoveList& moves) {
   constexpr Color them = Us == Color::White ? Color::Black : Color::White;
   const Square king_sq = position.king_square(Us);
   const int king = square_index(king_sq);
-  const Bitboard checkers = position.attackersTo(king_sq, them);
+  const Bitboard occ = position.occ_all();
+  const Threats<Us> threats(position);
+
+  // Squares the enemy pawns, knights and king attack, all at once.
+  Bitboard leaper_attacks = threats.king ? attacks::KingAtt[lsb_index(threats.king)] : 0;
+  if constexpr (Us == Color::White) {
+    leaper_attacks |= ((threats.pawns & ~FileAMask) >> 9) | ((threats.pawns & ~FileHMask) >> 7);
+  } else {
+    leaper_attacks |= ((threats.pawns & ~FileAMask) << 7) | ((threats.pawns & ~FileHMask) << 9);
+  }
+  for (Bitboard knights = threats.knights; knights;) {
+    leaper_attacks |= attacks::KnightAtt[pop_lsb(knights)];
+  }
 
   // The king must not shield squares behind it from a slider it steps away from.
-  const Bitboard occ_without_king = position.occ_all() & ~square_bb(king_sq);
-  Bitboard king_targets = attacks::KingAtt[king] & target_squares<Type>(position, Us);
+  const Bitboard occ_without_king = occ & ~square_bb(king_sq);
+  const Move king_base =
+      static_cast<Move>(king) | (static_cast<Move>(make_piece(Us, PieceType::King)) << MovedShift);
+  Bitboard king_targets =
+      attacks::KingAtt[king] & target_squares<Type>(position, Us) & ~leaper_attacks;
   while (king_targets) {
-    const Square to = static_cast<Square>(pop_lsb(king_targets));
-    if (!position.isSquareAttacked(to, them, occ_without_king)) {
-      moves.push(make_move(king_sq, to, make_piece(Us, PieceType::King), position.piece_on(to)));
+    const int to = pop_lsb(king_targets);
+    if (!threats.slides_to(to, occ_without_king)) {
+      moves.push(king_base | (static_cast<Move>(to) << ToShift) |
+                 (static_cast<Move>(position.piece_on(static_cast<Square>(to))) << CapturedShift));
+    }
+  }
+
+  // Checkers and pinned pieces. A slider that sees the king through enemy pieces
+  // alone either checks it, pins the one piece of ours in between, or neither.
+  Bitboard checkers = (attacks::KnightAtt[king] & threats.knights) |
+                      (attacks::PawnAtt[static_cast<int>(Us)][king] & threats.pawns);
+  Bitboard pinned = 0;
+  const Bitboard lined_up = (magic::BishopRays[king] & threats.diagonal) |
+                            (magic::RookRays[king] & threats.straight);
+  if (lined_up) {
+    const Bitboard enemies = position.occ(them);
+    Bitboard snipers = (magic::bishopAttacks(king, enemies) & threats.diagonal) |
+                       (magic::rookAttacks(king, enemies) & threats.straight);
+    while (snipers) {
+      const int sniper = pop_lsb(snipers);
+      const Bitboard blockers = BetweenBB[king][sniper] & occ;
+      if (!blockers) {
+        checkers |= 1ULL << sniper;
+      } else if (!(blockers & (blockers - 1))) {
+        pinned |= blockers;
+      }
     }
   }
 
@@ -292,7 +436,7 @@ void generate_legal(const Position& position, MoveList& moves) {
 
   LegalMask mask;
   mask.king_sq = king;
-  mask.pinned = pinned_pieces(position, Us, king) & position.occ(Us);
+  mask.pinned = pinned & position.occ(Us);
   if (checkers) {
     // Capture the checker or block it. BetweenBB is empty for non-sliders that
     // do not share a line, and for adjacent pieces.
@@ -313,8 +457,10 @@ void generate_legal(const Position& position, MoveList& moves) {
   if constexpr (wants_quiets(Type)) {
     if (!checkers) {
       for_each_castle(position, Us, [&](Move move, const CastlePath& path) {
-        if (!position.isSquareAttacked(path.passes_over, them) &&
-            !position.isSquareAttacked(path.to, them)) {
+        const Bitboard path_squares = square_bb(path.passes_over) | square_bb(path.to);
+        if (!(path_squares & leaper_attacks) &&
+            !threats.slides_to(square_index(path.passes_over), occ) &&
+            !threats.slides_to(square_index(path.to), occ)) {
           moves.push(move);
         }
       });

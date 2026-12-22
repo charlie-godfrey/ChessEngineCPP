@@ -54,8 +54,9 @@ class Position {
   Piece piece_on(Square square) const { return piece_on_[square_index(square)]; }
 
   Bitboard pieces(Color color, PieceType type) const {
-    return pieces_[static_cast<int>(color)][static_cast<int>(type)];
+    return by_piece_[static_cast<int>(color) * 6 + static_cast<int>(type)];
   }
+  Bitboard pieces(Piece piece) const { return by_piece_[static_cast<int>(piece)]; }
 
   Bitboard occ(Color color) const { return occ_[static_cast<int>(color)]; }
   Bitboard occ_all() const { return occ_all_; }
@@ -77,7 +78,8 @@ class Position {
   static constexpr std::size_t kColors = 2;
   static constexpr std::size_t kPieceTypes = 6;
 
-  std::array<std::array<Bitboard, kPieceTypes>, kColors> pieces_{};
+  // Indexed by Piece; the extra entry for Piece::None is never set.
+  std::array<Bitboard, 13> by_piece_{};
   std::array<Bitboard, kColors> occ_{};
   Bitboard occ_all_ = 0;
 
@@ -98,25 +100,36 @@ class Position {
 
   // Both require a valid square, and respectively an empty and an occupied one.
   void put_piece(Square square, Piece piece) {
-    const int color = static_cast<int>(color_of(piece));
-    const PieceType type = piece_type_of(piece);
-    const Bitboard mask = 1ULL << square_index(square);
-    piece_on_[square_index(square)] = piece;
-    pieces_[color][static_cast<int>(type)] |= mask;
-    occ_[color] |= mask;
+    const int sq = square_index(square);
+    const Bitboard mask = 1ULL << sq;
+    piece_on_[sq] = piece;
+    by_piece_[static_cast<int>(piece)] |= mask;
+    occ_[static_cast<int>(piece) >= 6] |= mask;
     occ_all_ |= mask;
-    if (type == PieceType::King) {
-      king_sq_[color] = square;
+    if (piece == Piece::WhiteKing || piece == Piece::BlackKing) {
+      king_sq_[static_cast<int>(piece) >= 6] = square;
     }
   }
   void remove_piece(Square square) {
-    const Piece piece = piece_on_[square_index(square)];
-    const int color = static_cast<int>(color_of(piece));
-    const Bitboard mask = ~(1ULL << square_index(square));
-    piece_on_[square_index(square)] = Piece::None;
-    pieces_[color][static_cast<int>(piece_type_of(piece))] &= mask;
-    occ_[color] &= mask;
+    const int sq = square_index(square);
+    const Piece piece = piece_on_[sq];
+    const Bitboard mask = ~(1ULL << sq);
+    piece_on_[sq] = Piece::None;
+    by_piece_[static_cast<int>(piece)] &= mask;
+    occ_[static_cast<int>(piece) >= 6] &= mask;
     occ_all_ &= mask;
+  }
+  // Moves `piece` between two squares; `to` must be empty.
+  void move_piece(Square from, Square to, Piece piece) {
+    const Bitboard both = (1ULL << square_index(from)) | (1ULL << square_index(to));
+    piece_on_[square_index(from)] = Piece::None;
+    piece_on_[square_index(to)] = piece;
+    by_piece_[static_cast<int>(piece)] ^= both;
+    occ_[static_cast<int>(piece) >= 6] ^= both;
+    occ_all_ ^= both;
+    if (piece == Piece::WhiteKing || piece == Piece::BlackKing) {
+      king_sq_[static_cast<int>(piece) >= 6] = to;
+    }
   }
 
   ZobristKey compute_key() const;
