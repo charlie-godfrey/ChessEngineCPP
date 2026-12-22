@@ -116,8 +116,9 @@ class Search {
     int score;
   };
 
-  // Quiet history: [color][from * 64 + to]
-  std::array<std::array<int, 4096>, 2> history_{};
+  // Quiet history: [color][threat][from * 64 + to], where threat is 2 if the
+  // opponent attacks the from square, plus 1 if it attacks the to square.
+  std::array<std::array<std::array<int, 4096>, 4>, 2> history_{};
 
   // Capture history: [piece][to][captured_type]
   std::array<std::array<std::array<int, 6>, 64>, 12> capture_history_{};
@@ -132,6 +133,12 @@ class Search {
     Move move = kNullMove;      // Played from here; kNullMove for a null move.
     Move excluded = kNullMove;  // Left out while testing whether it is singular.
     int pawn_slot = 0;          // Row of the pawn history.
+    int reduction = 0;          // Plies the parent took off this node's search.
+    int cutoffs = 0;            // Beta cutoffs so far among the parent's children.
+    int double_extensions = 0;  // Extensions of 2 or more on the line to here.
+    Bitboard threats = 0;       // Squares the opponent attacks (0 if not used).
+    bool in_check = false;
+    bool tt_pv = false;         // A PV node now, or the hash table says it was one.
   };
   std::array<Stack, kMaxPly> stack_{};
 
@@ -144,11 +151,14 @@ class Search {
   std::vector<PieceTo> pawn_history_;
 
   // How far off the static evaluation has been, by side to move and by features
-  // of the position: the pawns, White's pieces and Black's pieces.
+  // of the position: the pawns, White's pieces, Black's pieces, the minor pieces
+  // and kings, and the major pieces and kings.
   static constexpr std::size_t kCorrectionSize = 16384;
   static constexpr int kCorrectionMax = 1024;
   using CorrectionTable = std::array<std::array<std::int16_t, kCorrectionSize>, 2>;
   std::vector<CorrectionTable> correction_;
+  // The same by the move that led here: [side to move][piece][to].
+  std::array<std::array<std::array<std::int16_t, 64>, 12>, 2> continuation_correction_{};
 
   // Keys of every position before the current one, from the game and then from
   // the line being searched.
@@ -191,6 +201,11 @@ class Search {
 
   bool shouldAbort();
   bool isRepetition(const Position& position, int ply) const;
+  // Whether the side to move can repeat an earlier position of the line in one move.
+  bool hasUpcomingRepetition(const Position& position, int ply) const;
+  // Every square `color` attacks.
+  Bitboard attackedBy(const Position& position, Color color) const;
+  int threatIndex(Move move, int ply) const;
   // Material won by the move and the exchanges that follow on its square.
   // Quiet moves count only when quiet_too is set; otherwise they score 0.
   int see(const Position& position, Square from, Square to, bool quiet_too = false) const;
@@ -201,10 +216,10 @@ class Search {
   void buildLmrTable();
   void updateQuietHistories(Color color, Move move, int bonus, int ply);
   int quietHistory(Color color, Move move, int ply) const;
-  std::array<std::size_t, 3> correctionSlots(const Position& position) const;
-  int evaluateCorrected(const Position& position) const;
-  int corrected(const Position& position, int raw) const;
-  void updateCorrection(const Position& position, int difference, int depth);
+  std::array<std::size_t, 5> correctionSlots(const Position& position) const;
+  int evaluateCorrected(const Position& position, int ply) const;
+  int corrected(const Position& position, int raw, int ply) const;
+  void updateCorrection(const Position& position, int difference, int depth, int ply);
   void updateCaptureHistory(Move move, int depth, bool good);
   void updateCutoffTables(Color color, Move move, int depth, int ply);
   int elapsedMs() const;  // As the time limits see it.

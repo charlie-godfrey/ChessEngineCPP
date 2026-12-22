@@ -16,6 +16,7 @@ struct SearchParams {
   int razor_margin = 361;  // Per depth.
   int futility_margin_per_depth = 118;
   int probcut_margin = 220;
+  int null_lead_divisor = 200;  // The null move search is a ply shallower per this much lead.
 
   int lmp_base = 11;
   int lmp_depth_sq_coeff = 1;
@@ -25,6 +26,8 @@ struct SearchParams {
   int lmr_base = 50;      // Hundredths of a ply.
   int lmr_divisor = 154;  // Hundredths. Larger reduces late moves less.
   int lmr_history_divisor = 10190;  // History worth one ply of reduction.
+  int lmr_not_improving = 1024;     // Extra reduction, in 1024ths of a ply.
+  int lmr_cut_node = 1024;          // The same where a cutoff is expected.
 
   int singular_margin = 43;  // Per depth, in sixteenths of a centipawn.
 
@@ -33,6 +36,40 @@ struct SearchParams {
   int correction_weight = 80;
   int see_quiet_margin = 13;     // Quiet moves losing more than this * depth^2 are skipped.
   int see_capture_margin = 126;  // Captures losing more than this * depth are skipped.
+
+  // Added 22 December 2026, untuned. Each can be tuned to "off": the comment says how.
+  // Singular extensions: +2 when the rest fall this far below the singular beta, +3
+  // further still (quiet hash moves only); at most se_max_double of them on a line.
+  int se_double_margin = 20;   // Off at the maximum.
+  int se_triple_margin = 120;  // Off at the maximum.
+  int se_max_double = 8;       // 0 = off.
+  int se_negative = 2;         // Plies taken off the hash move when even it is not needed (0 = off).
+  int se_cut_negative = 1;     // The same at an expected cut node (0 = off).
+  // Late move reductions, in 1024ths of a ply (0 = off).
+  int lmr_ttpv = 1024;        // Less on lines that were a PV.
+  int lmr_tt_capture = 512;   // More for quiet moves when the hash move is a capture.
+  int lmr_cutoffs = 1024;     // More when the other moves here keep being refuted.
+  // Hindsight: a ply more after a big reduction that was not needed, a ply less
+  // when both sides' evaluations say the position is quiet.
+  int hindsight_extension = 1;      // 0 = off.
+  int hindsight_margin = 200;       // Off at the maximum.
+  int tt_eval = 1;                  // Use the hash score as the evaluation where its bound allows (0 = off).
+  int rfp_blend = 512;              // Reverse futility returns this share (/1024) of the way back to beta (0 = off).
+  int nmp_verify_depth = 14;        // Verify null move cutoffs from this depth (off at the maximum).
+  int nmp_tt_guard = 1;             // No null move when the hash says the score is below beta (0 = off).
+  int nmp_depth_margin = 0;         // Null move allowed from beta - this * depth + nmp_base (0, 0 = as before).
+  int nmp_base = 0;
+  int hist_prune_depth = 4;         // Prune quiet moves with bad history up to this depth (0 = off).
+  int hist_prune_margin = 3000;     // Per depth.
+  int history_threats = 1;          // Split quiet history by whether from and to are attacked (0 = off).
+  // More correction histories (0 = off): minor pieces, major pieces, and by the
+  // move that led here.
+  int correction_minor = 40;
+  int correction_major = 40;
+  int correction_continuation = 60;
+  int q_standpat_blend = 512;       // Stand pat above beta returns this share (/1024) back to beta (0 = off).
+  int q_see_margin = 0;             // Quiescence skips captures losing more than this.
+  int fifty_scale = 200;            // Evaluation times (fifty_scale - halfmove clock) / fifty_scale (off at the maximum).
 
   int delta_margin = 445;
   int quiescence_max_depth = 14;

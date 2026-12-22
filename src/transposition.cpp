@@ -44,14 +44,16 @@ TranspositionTable::Contents TranspositionTable::read(const Slot& slot) {
           static_cast<std::int16_t>(data & 0xffff),
           static_cast<std::int8_t>(data >> 16 & 0xff),
           static_cast<BoundType>(data >> 24 & 3),
-          static_cast<std::uint8_t>(data >> 26)};
+          static_cast<std::uint8_t>(data >> 26 & 31),
+          (data >> 31) != 0};
 }
 
 void TranspositionTable::write(Slot& slot, const Contents& contents) {
   const std::uint32_t data = static_cast<std::uint16_t>(contents.score) |
                              static_cast<std::uint32_t>(static_cast<std::uint8_t>(contents.depth)) << 16 |
                              static_cast<std::uint32_t>(contents.bound) << 24 |
-                             static_cast<std::uint32_t>(contents.generation) << 26;
+                             static_cast<std::uint32_t>(contents.generation & 31) << 26 |
+                             static_cast<std::uint32_t>(contents.pv) << 31;
   const std::uint32_t first =
       contents.key_check | static_cast<std::uint32_t>(static_cast<std::uint16_t>(contents.eval)) << 16;
   slot.check.store(first ^ contents.best_move ^ data, std::memory_order_relaxed);
@@ -64,7 +66,7 @@ bool TranspositionTable::probe(ZobristKey key, TTEntry& entry) const {
   for (const Slot& slot : buckets_[key & index_mask_].slots) {
     const Contents found = read(slot);
     if (found.key_check == check && found.bound != BoundType::None) {
-      entry = {found.best_move, found.score, found.depth, found.bound, found.eval};
+      entry = {found.best_move, found.score, found.depth, found.bound, found.eval, found.pv};
       return true;
     }
   }
@@ -72,7 +74,7 @@ bool TranspositionTable::probe(ZobristKey key, TTEntry& entry) const {
 }
 
 void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int depth,
-                               BoundType bound, int eval) {
+                               BoundType bound, int eval, bool pv) {
   const std::uint16_t check = key_check(key);
   Slot* target = nullptr;
   int lowest_value = INT_MAX;
@@ -114,7 +116,7 @@ void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int dep
   }
 
   write(*target, {check, static_cast<std::int16_t>(std::clamp(eval, -32768, 32767)), bestMove, static_cast<std::int16_t>(std::clamp(score, -32000, 32000)),
-                  static_cast<std::int8_t>(std::clamp(depth, -127, 127)), bound, generation_});
+                  static_cast<std::int8_t>(std::clamp(depth, -127, 127)), bound, generation_, pv});
 }
 
 void TranspositionTable::clear() {

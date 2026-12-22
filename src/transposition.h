@@ -28,6 +28,7 @@ struct TTEntry {
   std::int8_t depth = 0;
   BoundType bound = BoundType::None;
   std::int16_t eval = kNoEval;  // The static evaluation, before any correction.
+  bool pv = false;              // Stored by a PV node, or by a line that was one (ttPv).
 };
 
 // probe() and store() may be called from several threads at once, nothing else.
@@ -38,7 +39,7 @@ class TranspositionTable {
 
   bool probe(ZobristKey key, TTEntry& entry) const;
   void store(ZobristKey key, Move bestMove, int score, int depth, BoundType bound,
-             int eval = kNoEval);
+             int eval = kNoEval, bool pv = false);
   void prefetch(ZobristKey key) const {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_prefetch(&buckets_[key & index_mask_]);
@@ -56,7 +57,7 @@ class TranspositionTable {
 
  private:
   static constexpr int kBucketSize = 5;
-  static constexpr std::uint8_t kGenerationMask = 63;
+  static constexpr std::uint8_t kGenerationMask = 31;
 
   // The low key bits pick the bucket, and 16 of the high bits are stored, so a
   // match checks at least 34 bits with the smallest table. The rare false match is
@@ -68,7 +69,7 @@ class TranspositionTable {
   struct Slot {
     std::atomic<std::uint32_t> check{0};  // key check and evaluation, 16 bits each
     std::atomic<std::uint32_t> move{kNullMove};
-    std::atomic<std::uint32_t> data{0};  // score, depth, bound and generation
+    std::atomic<std::uint32_t> data{0};  // score, depth, bound, generation and pv
   };
   struct Contents {
     std::uint16_t key_check;
@@ -78,6 +79,7 @@ class TranspositionTable {
     std::int8_t depth;
     BoundType bound;
     std::uint8_t generation;
+    bool pv;
   };
   static Contents read(const Slot& slot);
   static void write(Slot& slot, const Contents& contents);

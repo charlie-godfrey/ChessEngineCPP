@@ -6,6 +6,7 @@
 #include "makemove.h"
 #include "movegen.h"
 #include "time_manager.h"
+#include "zobrist.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,7 +79,7 @@ void pick_best(ScoredMove* moves, int count, int i) {
 Search::Search() : Search(std::make_shared<TranspositionTable>()) {}
 
 Search::Search(std::shared_ptr<TranspositionTable> tt)
-    : continuation_(12), pawn_history_(kPawnHistorySize), correction_(3), tt_(std::move(tt)) {
+    : continuation_(12), pawn_history_(kPawnHistorySize), correction_(5), tt_(std::move(tt)) {
   buildLmrTable();
 }
 
@@ -128,13 +129,16 @@ void Search::clearHistories() {
   std::fill(continuation_.begin(), continuation_.end(), std::array<PieceTo, 64>{});
   std::fill(pawn_history_.begin(), pawn_history_.end(), PieceTo{});
   std::fill(correction_.begin(), correction_.end(), CorrectionTable{});
+  continuation_correction_ = {};
   last_score_valid_ = false;
 }
 
 void Search::startNewSearch() {
   // Keep half of what the last search learned about each move.
   for (auto& side : history_) {
-    for (int& v : side) v /= 2;
+    for (auto& threat : side) {
+      for (int& v : threat) v /= 2;
+    }
   }
   for (auto& squares : capture_history_) {
     for (auto& victims : squares) {
@@ -157,9 +161,15 @@ void nudge(Entry& entry, int bonus, int limit) {
 constexpr int kHistoryLimit = 8192;
 }  // namespace
 
+int Search::threatIndex(Move move, int ply) const {
+  const Bitboard threats = stack_[ply].threats;
+  return 2 * ((threats >> square_index(from_square(move))) & 1) +
+         ((threats >> square_index(to_square(move))) & 1);
+}
+
 void Search::updateQuietHistories(Color color, Move move, int bonus, int ply) {
-  nudge(history_[static_cast<int>(color)][square_index(from_square(move)) * 64 +
-                                          square_index(to_square(move))],
+  nudge(history_[static_cast<int>(color)][threatIndex(move, ply)]
+                [square_index(from_square(move)) * 64 + square_index(to_square(move))],
         bonus, kHistoryLimit);
   nudge(pawn_history_[stack_[ply].pawn_slot][static_cast<int>(moved_piece(move))]
                      [square_index(to_square(move))],
@@ -175,8 +185,8 @@ void Search::updateQuietHistories(Color color, Move move, int bonus, int ply) {
 }
 
 int Search::quietHistory(Color color, Move move, int ply) const {
-  int total = history_[static_cast<int>(color)][square_index(from_square(move)) * 64 +
-                                                square_index(to_square(move))];
+  int total = history_[static_cast<int>(color)][threatIndex(move, ply)]
+                      [square_index(from_square(move)) * 64 + square_index(to_square(move))];
   total += pawn_history_[stack_[ply].pawn_slot][static_cast<int>(moved_piece(move))]
                         [square_index(to_square(move))];
   for (int back : {1, 2, 4}) {
@@ -190,12 +200,12 @@ int Search::quietHistory(Color color, Move move, int ply) const {
   return total;
 }
 
-std::array<std::size_t, 3> Search::correctionSlots(const Position& position) const {
+std::array<std::size_t, 5> Search::correctionSlots(const Position& position) const {
   const auto mix = [](std::uint64_t hash, Bitboard pieces) {
     hash = (hash ^ pieces) * 0x9e3779b97f4a7c15ULL;
     return hash ^ (hash >> 32);
   };
-  std::array<std::uint64_t, 3> hash{};
+  std::array<std::uint64_t, 5> hash{};
   for (int c = 0; c < 2; ++c) {
     const Color color = static_cast<Color>(c);
     hash[0] = mix(hash[0], position.pieces(color, PieceType::Pawn));
@@ -203,30 +213,57 @@ std::array<std::size_t, 3> Search::correctionSlots(const Position& position) con
                            PieceType::Queen, PieceType::King}) {
       hash[1 + c] = mix(hash[1 + c], position.pieces(color, type));
     }
+    for (PieceType type : {PieceType::Knight, PieceType::Bishop, PieceType::King}) {
+      hash[3] = mix(hash[3], position.pieces(color, type));
+    }
+    for (PieceType type : {PieceType::Rook, PieceType::Queen, PieceType::King}) {
+      hash[4] = mix(hash[4], position.pieces(color, type));
+    }
   }
-  return {hash[0] % kCorrectionSize, hash[1] % kCorrectionSize, hash[2] % kCorrectionSize};
+  std::array<std::size_t, 5> slots{};
+  for (int i = 0; i < 5; ++i) slots[i] = hash[i] % kCorrectionSize;
+  return slots;
 }
 
-int Search::evaluateCorrected(const Position& position) const {
-  return corrected(position, eval_for_side(position));
+int Search::evaluateCorrected(const Position& position, int ply) const {
+  return corrected(position, eval_for_side(position), ply);
 }
 
-int Search::corrected(const Position& position, int raw) const {
+// The static evaluation: the network's, corrected by how far off it has been in
+// similar positions, then drawn towards 0 as the fifty-move limit nears.
+int Search::corrected(const Position& position, int raw, int ply) const {
   const auto slots = correctionSlots(position);
   const int stm = static_cast<int>(position.side_to_move());
+  const int weights[5] = {params_.correction_weight, params_.correction_weight,
+                          params_.correction_weight, params_.correction_minor,
+                          params_.correction_major};
   int total = 0;
-  for (std::size_t i = 0; i < slots.size(); ++i) total += correction_[i][stm][slots[i]];
-  return std::clamp(raw + total * params_.correction_weight / kCorrectionMax,
-                    -kMateThreshold + 1, kMateThreshold - 1);
+  for (std::size_t i = 0; i < slots.size(); ++i) total += correction_[i][stm][slots[i]] * weights[i];
+  if (ply >= 1 && stack_[ply - 1].move != kNullMove) {
+    const Move previous = stack_[ply - 1].move;
+    total += continuation_correction_[stm][static_cast<int>(moved_piece(previous))]
+                                     [square_index(to_square(previous))] *
+             params_.correction_continuation;
+  }
+  int value = raw + total / kCorrectionMax;
+  const int fifty = params_.fifty_scale;
+  if (fifty > 0) value = value * std::max(0, fifty - position.halfmove_clock()) / fifty;
+  return std::clamp(value, -kMateThreshold + 1, kMateThreshold - 1);
 }
 
-void Search::updateCorrection(const Position& position, int difference, int depth) {
+void Search::updateCorrection(const Position& position, int difference, int depth, int ply) {
   const auto slots = correctionSlots(position);
   const int stm = static_cast<int>(position.side_to_move());
   const int bonus =
       std::clamp(difference * depth / 8, -kCorrectionMax / 4, kCorrectionMax / 4);
   for (std::size_t i = 0; i < slots.size(); ++i) {
     nudge(correction_[i][stm][slots[i]], bonus, kCorrectionMax);
+  }
+  if (ply >= 1 && stack_[ply - 1].move != kNullMove) {
+    const Move previous = stack_[ply - 1].move;
+    nudge(continuation_correction_[stm][static_cast<int>(moved_piece(previous))]
+                                  [square_index(to_square(previous))],
+          bonus, kCorrectionMax);
   }
 }
 
@@ -297,6 +334,93 @@ bool Search::isRepetition(const Position& position, int ply) const {
     }
   }
   return false;
+}
+
+namespace {
+// Every reversible move of a piece between two squares, by the key change it
+// makes, for finding a repetition one move ahead (Marcel van Kervinck's method).
+struct CuckooTable {
+  std::array<ZobristKey, 8192> keys{};
+  std::array<std::uint16_t, 8192> moves{};  // from | to << 6; 0 = empty
+
+  static unsigned h1(ZobristKey key) { return static_cast<unsigned>(key & 0x1fff); }
+  static unsigned h2(ZobristKey key) { return static_cast<unsigned>((key >> 16) & 0x1fff); }
+
+  CuckooTable() {
+    for (int c = 0; c < 2; ++c) {
+      for (PieceType type : {PieceType::Knight, PieceType::Bishop, PieceType::Rook,
+                             PieceType::Queen, PieceType::King}) {
+        const int t = static_cast<int>(type);
+        for (int s1 = 0; s1 < 64; ++s1) {
+          Bitboard reach = 0;
+          if (type == PieceType::Knight) reach = attacks::KnightAtt[s1];
+          if (type == PieceType::King) reach = attacks::KingAtt[s1];
+          if (type == PieceType::Bishop || type == PieceType::Queen) reach |= magic::bishopAttacks(s1, 0);
+          if (type == PieceType::Rook || type == PieceType::Queen) reach |= magic::rookAttacks(s1, 0);
+          for (int s2 = s1 + 1; s2 < 64; ++s2) {
+            if (!((reach >> s2) & 1)) continue;
+            ZobristKey key = zobrist::piece[c][t][s1] ^ zobrist::piece[c][t][s2] ^ zobrist::side;
+            std::uint16_t move = static_cast<std::uint16_t>(s1 | s2 << 6);
+            unsigned i = h1(key);
+            while (true) {
+              std::swap(keys[i], key);
+              std::swap(moves[i], move);
+              if (move == 0) break;
+              i = i == h1(key) ? h2(key) : h1(key);
+            }
+          }
+        }
+      }
+    }
+  }
+};
+
+const CuckooTable& cuckoo() {
+  static const CuckooTable table;
+  return table;
+}
+}  // namespace
+
+bool Search::hasUpcomingRepetition(const Position& position, int ply) const {
+  const int available = static_cast<int>(key_history_.size());
+  const int end = std::min({position.halfmove_clock(), position.plies_since_null(), available});
+  if (end < 3) return false;
+  const CuckooTable& table = cuckoo();
+  const ZobristKey key = position.key();
+  const Bitboard occupied = position.occ_all();
+  for (int i = 3; i <= end; i += 2) {
+    const ZobristKey move_key = key ^ key_history_[available - i];
+    unsigned j = CuckooTable::h1(move_key);
+    if (table.keys[j] != move_key) {
+      j = CuckooTable::h2(move_key);
+      if (table.keys[j] != move_key) continue;
+    }
+    const int s1 = table.moves[j] & 63;
+    const int s2 = table.moves[j] >> 6;
+    if (BetweenBB[s1][s2] & occupied) continue;
+    // Only a repetition inside the searched line, and only by a piece of ours.
+    if (ply <= i) continue;
+    const Piece piece = position.piece_on(static_cast<Square>(
+        position.piece_on(static_cast<Square>(s1)) == Piece::None ? s2 : s1));
+    if (piece != Piece::None && color_of(piece) == position.side_to_move()) return true;
+  }
+  return false;
+}
+
+Bitboard Search::attackedBy(const Position& position, Color color) const {
+  using namespace attacks;
+  const Bitboard occupied = position.occ_all();
+  Bitboard attacked = 0;
+  Bitboard bb = position.pieces(color, PieceType::Pawn);
+  while (bb) attacked |= PawnAtt[static_cast<int>(color)][pop_lsb(bb)];
+  bb = position.pieces(color, PieceType::Knight);
+  while (bb) attacked |= KnightAtt[pop_lsb(bb)];
+  bb = position.pieces(color, PieceType::Bishop) | position.pieces(color, PieceType::Queen);
+  while (bb) attacked |= magic::bishopAttacks(pop_lsb(bb), occupied);
+  bb = position.pieces(color, PieceType::Rook) | position.pieces(color, PieceType::Queen);
+  while (bb) attacked |= magic::rookAttacks(pop_lsb(bb), occupied);
+  attacked |= KingAtt[lsb_index(position.pieces(color, PieceType::King))];
+  return attacked;
 }
 
 Bitboard Search::allAttackers(const Position& position, int sq, Bitboard occ) const {
@@ -378,6 +502,10 @@ int Search::scoreTactical(Move move, int see_score) {
   return material * 10000 + mvv_lva(move);
 }
 
+namespace {
+int tt_score_q(const TTEntry& entry, int ply) { return score_from_tt(entry.score, ply); }
+}  // namespace
+
 int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int ply) {
   if (shouldAbort()) {
     return 0;
@@ -388,7 +516,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
 
   const bool in_check = position.inCheck(position.side_to_move());
   if (ply >= kMaxPly - 1) {
-    return in_check ? kScoreDraw : evaluateCorrected(position);
+    return in_check ? kScoreDraw : evaluateCorrected(position, ply);
   }
 
   constexpr int kQsearchDepth = -1;
@@ -424,9 +552,19 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     }
   } else {
     raw_eval = tt_hit && tt_entry.eval != kNoEval ? tt_entry.eval : eval_for_side(position);
-    const int stand_pat = corrected(position, raw_eval);
-    if (stand_pat >= beta || qdepth >= params_.quiescence_max_depth) {
-      return stand_pat;
+    int stand_pat = corrected(position, raw_eval, ply);
+    // A hash score is a better guess than the evaluation where its bound allows.
+    if (params_.tt_eval && tt_hit && !isMateScore(tt_score_q(tt_entry, ply)) &&
+        (tt_entry.bound == BoundType::Exact ||
+         (tt_entry.bound == BoundType::Lower && tt_score_q(tt_entry, ply) > stand_pat) ||
+         (tt_entry.bound == BoundType::Upper && tt_score_q(tt_entry, ply) < stand_pat))) {
+      stand_pat = tt_score_q(tt_entry, ply);
+    }
+    if (stand_pat >= beta) {
+      // Fail firm: part of the way back to beta, as the true score is likely lower.
+      return isMateScore(stand_pat)
+                 ? stand_pat
+                 : beta + (stand_pat - beta) * (1024 - params_.q_standpat_blend) / 1024;
     }
     best_score = stand_pat;
     alpha = std::max(alpha, stand_pat);
@@ -441,7 +579,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
         continue;
       }
       const int see_score = see(position, from_square(move), to_square(move));
-      if (!promotes && see_score < 0) {
+      if (!promotes && see_score < -params_.q_see_margin) {
         continue;
       }
       moves[count++] = {move, scoreTactical(move, see_score)};
@@ -463,6 +601,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     }
 
     Undo undo;
+    stack_[ply].move = move;
     makeMove(position, move, undo);
     const int score = -quiescence(position, -beta, -alpha, next_qdepth, ply + 1);
     unmakeMove(position, move, undo);
@@ -484,7 +623,8 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     const BoundType bound = best_score >= beta            ? BoundType::Lower
                             : best_score > original_alpha ? BoundType::Exact
                                                           : BoundType::Upper;
-    tt_->store(key, best_move, score_to_tt(best_score, ply), kQsearchDepth, bound, raw_eval);
+    tt_->store(key, best_move, score_to_tt(best_score, ply), kQsearchDepth, bound, raw_eval,
+               tt_hit && tt_entry.pv);
   }
   return best_score;
 }
@@ -511,15 +651,27 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   }
 
   const bool in_check = position.inCheck(us);
-  const int new_depth = depth - 1;
+  int new_depth = depth - 1;
   const bool pv_node = beta - alpha > 1;
   const Move excluded = stack_[ply].excluded;
+  stack_[ply].in_check = in_check;
+  const int prior_reduction = stack_[ply].reduction;
+  stack_[ply].reduction = 0;
+  if (ply + 1 < kMaxPly) stack_[ply + 1].cutoffs = 0;
+
+  // A move that repeats an earlier position is available: at least a draw.
+  if (!root && alpha < kScoreDraw && hasUpcomingRepetition(position, ply)) {
+    alpha = kScoreDraw;
+    if (alpha >= beta) return alpha;
+  }
 
   const ZobristKey key = position.key();
   TTEntry tt_entry;
   const bool tt_hit = tt_->probe(key, tt_entry);
   const int tt_score = tt_hit ? score_from_tt(tt_entry.score, ply) : 0;
   Move hash_move = tt_hit ? tt_entry.bestMove : kNullMove;
+  if (excluded == kNullMove) stack_[ply].tt_pv = pv_node || (tt_hit && tt_entry.pv);
+  const bool tt_pv = stack_[ply].tt_pv;
 
   // Near the fifty-move limit a stored score may no longer be reachable.
   if (tt_hit && !root && !pv_node && excluded == kNullMove && tt_entry.depth >= depth &&
@@ -531,16 +683,10 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     }
   }
 
-  // Internal iterative deepening: find a first move to try.
-  if (hash_move == kNullMove && excluded == kNullMove && depth >= 6) {
-    negamax(position, depth - 2, alpha, beta, ply, allow_null, cut_node);
-    if (aborted_) {
-      return 0;
-    }
-    TTEntry iid_entry;
-    if (tt_->probe(key, iid_entry)) {
-      hash_move = iid_entry.bestMove;
-    }
+  // Internal iterative reduction: with no hash move, search a ply shallower.
+  if (hash_move == kNullMove && excluded == kNullMove && depth >= 4) {
+    --depth;
+    --new_depth;
   }
 
   MoveList legal_moves;
@@ -570,9 +716,35 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   }
   const int static_eval = in_check                ? 0
                           : excluded != kNullMove ? stack_[ply].static_eval
-                                                  : corrected(position, raw_eval);
+                                                  : corrected(position, raw_eval, ply);
   stack_[ply].static_eval = static_eval;
   const bool improving = !in_check && ply >= 2 && static_eval > stack_[ply - 2].static_eval;
+
+  // The evaluation the pruning below uses: the hash score where its bound says it
+  // is closer to the truth than the static evaluation.
+  int eval = static_eval;
+  if (params_.tt_eval && tt_hit && !in_check && excluded == kNullMove && !isMateScore(tt_score) &&
+      (tt_entry.bound == BoundType::Exact ||
+       (tt_entry.bound == BoundType::Lower && tt_score > static_eval) ||
+       (tt_entry.bound == BoundType::Upper && tt_score < static_eval))) {
+    eval = tt_score;
+  }
+
+  // Hindsight: the parent reduced this node a lot and the evaluation did not get
+  // worse for the parent's opponent, so search it deeper; or both evaluations say
+  // the position is calm, so a reduced search was enough.
+  if (!in_check && excluded == kNullMove && ply >= 1 && !stack_[ply - 1].in_check &&
+      stack_[ply - 1].move != kNullMove) {
+    const int parent_eval = stack_[ply - 1].static_eval;
+    if (params_.hindsight_extension && prior_reduction >= 3 && static_eval <= -parent_eval) {
+      ++depth;
+      ++new_depth;
+    }
+    if (prior_reduction >= 1 && depth >= 2 && static_eval + parent_eval > params_.hindsight_margin) {
+      --depth;
+      --new_depth;
+    }
+  }
   const std::uint64_t pawns =
       (position.pieces(Color::White, PieceType::Pawn) * 0x9e3779b97f4a7c15ULL) ^
       (position.pieces(Color::Black, PieceType::Pawn) * 0xc2b2ae3d27d4eb4fULL);
@@ -583,13 +755,13 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
 
   // Reverse futility: so far above beta that a shallow search will not change it.
   if (may_shortcut && depth <= params_.rfp_max_depth && !isMateScore(beta) &&
-      static_eval - params_.rfp_margin * (depth - (improving ? 1 : 0)) >= beta) {
-    return static_eval;
+      eval - params_.rfp_margin * (depth - (improving ? 1 : 0)) >= beta) {
+    return beta + (eval - beta) * (1024 - params_.rfp_blend) / 1024;
   }
 
   // Razoring: far below alpha near the leaves, see whether captures can help.
   if (may_shortcut && depth <= 3) {
-    if (static_eval + params_.razor_margin * depth < alpha) {
+    if (eval + params_.razor_margin * depth < alpha) {
       const int score = quiescence(position, alpha, beta, 0, ply);
       if (aborted_) {
         return 0;
@@ -602,11 +774,13 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
 
   // Null move pruning: if passing still beats beta, a real move should too. That
   // reasoning fails in zugzwang, which is mostly a problem with only pawns left.
-  if (may_shortcut && allow_null && depth >= 3 && static_eval >= beta &&
+  if (may_shortcut && allow_null && depth >= 3 && eval >= beta &&
+      static_eval >= beta - params_.nmp_depth_margin * depth + params_.nmp_base &&
+      !(params_.nmp_tt_guard && tt_hit && tt_entry.bound == BoundType::Upper && tt_score < beta) &&
       !isMateScore(beta) && position.hasNonPawnMaterial(us)) {
     // Shallower the more depth there is and the further ahead it already is.
     const int null_depth =
-        std::max(0, depth - 4 - depth / 3 - std::min((static_eval - beta) / 200, 3));
+        std::max(0, depth - 4 - depth / 3 - std::min((eval - beta) / params_.null_lead_divisor, 3));
 
     Undo undo;
     key_history_.push_back(key);
@@ -620,7 +794,12 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       return 0;
     }
     if (score >= beta) {
-      return isMateScore(score) ? beta : score;  // A mate after passing proves nothing.
+      const int result = isMateScore(score) ? beta : score;  // A mate after passing proves nothing.
+      if (depth < params_.nmp_verify_depth) return result;
+      // Deep down, check with a real search (without passing) that it holds.
+      const int verified = negamax(position, null_depth, beta - 1, beta, ply, false, false);
+      if (aborted_) return 0;
+      if (verified >= beta) return result;
     }
   }
 
@@ -632,6 +811,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   }
 
   const bool hash_move_legal = hash_move != kNullMove && contains(legal_moves, hash_move);
+  stack_[ply].threats = params_.history_threats ? attackedBy(position, opposite(us)) : 0;
 
   // ProbCut: if a good capture beats beta by a margin at reduced depth, trust it.
   if (may_shortcut && depth >= 5 && !isMateScore(beta)) {
@@ -679,8 +859,19 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     }
     if (score < singular_beta) {
       singular_extension = 1;
+      // Far below: extend more, a limited number of times on one line.
+      if (!pv_node && stack_[ply].double_extensions < params_.se_max_double) {
+        if (score < singular_beta - params_.se_double_margin) singular_extension = 2;
+        if (!is_tactical(hash_move) && score < singular_beta - params_.se_triple_margin) {
+          singular_extension = 3;
+        }
+      }
     } else if (!pv_node && !full_width_ && singular_beta >= beta) {
       return singular_beta;  // Even without the best move there is a cutoff.
+    } else if (tt_score >= beta) {
+      singular_extension = -params_.se_negative;  // Others would do too: the hash move needs less.
+    } else if (cut_node) {
+      singular_extension = -params_.se_cut_negative;
     }
   }
 
@@ -738,7 +929,10 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       if (!improving) move_limit /= 2;
       const int futility_margin = params_.futility_margin_per_depth * std::max(1, new_depth);
       prune = move_number > move_limit ||
-              (new_depth <= 3 && static_eval + futility_margin < alpha);
+              (new_depth <= 3 && static_eval + futility_margin < alpha) ||
+              // History pruning: quiet moves that have kept failing.
+              (depth <= params_.hist_prune_depth &&
+               moves[i].score < -params_.hist_prune_margin * depth);
     }
     // SEE pruning: skip moves that lose material outright near the leaves.
     if (!prune && !root && !full_width_ && !in_check && !is_hash_move &&
@@ -754,8 +948,13 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       fine_reduction = lmr_table_[std::min(depth, kLmrMaxDepth - 1)]
                                  [std::min(move_number, kLmrMaxMoves - 1)];
       if (pv_node) fine_reduction -= 1024;
-      if (!improving) fine_reduction += 1024;
-      if (cut_node) fine_reduction += 1024;
+      if (tt_pv) fine_reduction -= params_.lmr_ttpv;
+      if (!improving) fine_reduction += params_.lmr_not_improving;
+      if (cut_node) fine_reduction += params_.lmr_cut_node;
+      if (hash_move_legal && is_capture(hash_move) && !is_capture(move)) {
+        fine_reduction += params_.lmr_tt_capture;
+      }
+      if (ply + 1 < kMaxPly && stack_[ply + 1].cutoffs > 2) fine_reduction += params_.lmr_cutoffs;
       if (is_capture(move)) {
         const int history = capture_history_[static_cast<int>(moved_piece(move))]
                                             [square_index(to_square(move))]
@@ -774,9 +973,12 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       continue;
     }
 
-    const int move_depth = new_depth + (is_hash_move ? singular_extension : 0);
+    const int extension = is_hash_move ? singular_extension : 0;
+    const int move_depth = new_depth + extension;
     Undo undo;
     stack_[ply].move = move;
+    stack_[ply + 1].double_extensions = stack_[ply].double_extensions + (extension >= 2);
+    stack_[ply + 1].reduction = 0;
     const std::uint64_t nodes_before = nodes_searched_.load(std::memory_order_relaxed);
     makeMove(position, move, undo);
     int score;
@@ -785,8 +987,10 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
                        !pv_node && !cut_node);
     } else {
       // A reduced search is expected to fail, which makes the child a cut node.
+      stack_[ply + 1].reduction = reduction;
       score = -negamax(position, move_depth - reduction, -alpha - 1, -alpha, ply + 1, true,
                        reduction > 0 || !cut_node);
+      stack_[ply + 1].reduction = 0;
       if (reduction > 0 && score > alpha) {
         int full_depth = move_depth;
         if (!root) {
@@ -822,6 +1026,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       alpha = score;
       if (root) root_raised_ = move;
       if (score >= beta) {
+        ++stack_[ply].cutoffs;
         updateCutoffTables(us, move, depth, ply);
         if (!is_tactical(move)) {
           const int malus = std::min(params_.history_bonus * depth, params_.history_bonus_max);
@@ -852,9 +1057,9 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   if (!in_check && !isMateScore(best_score) && !is_tactical(best_move) &&
       !(bound == BoundType::Lower && best_score <= static_eval) &&
       !(bound == BoundType::Upper && best_score >= static_eval)) {
-    updateCorrection(position, best_score - static_eval, depth);
+    updateCorrection(position, best_score - static_eval, depth, ply);
   }
-  tt_->store(key, best_move, score_to_tt(best_score, ply), depth, bound, raw_eval);
+  tt_->store(key, best_move, score_to_tt(best_score, ply), depth, bound, raw_eval, tt_pv);
   return best_score;
 }
 
