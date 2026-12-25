@@ -75,9 +75,8 @@ struct SearchParams {
   // Stockfish, Reckless and PlentyChess (22 December 2026), converted to Aurora's
   // centipawns and history sizes.
   // Quiescence: captures searched before only promotions, recaptures and checks are
-  // left, and quiet replies to a check searched once one of them is safe (8 = off).
+  // left (8 = off).
   int q_move_limit = 2;
-  int q_evasion_limit = 1;
   int q_evasion_history = 1;    // Order the quiet replies to a check by history (0 = off).
   int q_futility_margin = 85;  // Skip captures that end up this far short of alpha (off at the maximum).
   // Late move reductions: less where the evaluation has been wrong, in 1024ths of a

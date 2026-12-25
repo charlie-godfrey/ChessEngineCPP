@@ -137,7 +137,6 @@ const std::vector<SearchParamInfo>& searchParamList() {
     {"q_see_margin", &P::q_see_margin, 0, 300, 15},
     {"fifty_scale", &P::fifty_scale, 100, 2000, 50},
     {"q_move_limit", &P::q_move_limit, 1, 8, 1},
-    {"q_evasion_limit", &P::q_evasion_limit, 0, 8, 1},
     {"q_evasion_history", &P::q_evasion_history, 0, 1, 1},
     {"q_futility_margin", &P::q_futility_margin, 50, 2000, 25},
     {"lmr_correction", &P::lmr_correction, 0, 32, 2},

@@ -222,7 +222,6 @@ const std::vector<Feature>& featureList() {
     {"q_standpat_blend", {{&P::q_standpat_blend, 0}}},
     {"q_see_margin", {{&P::q_see_margin, 0}}},
     {"q_move_limit", {{&P::q_move_limit, 8}}},
-    {"q_evasion_limit", {{&P::q_evasion_limit, 8}}},
     {"q_evasion_history", {{&P::q_evasion_history, 0}}},
     {"q_futility", {{&P::q_futility_margin, 2000}}},
     {"fifty_scale", {{&P::fifty_scale, 2000}}},

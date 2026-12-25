@@ -652,21 +652,14 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
   }
 
   CheckSquares checks;
-  constexpr int kNoLimit = 8;  // The move limits' value for "off".
-  int quiets_searched = 0;
+  constexpr int kNoLimit = 8;  // The move limit's value for "off".
   const bool may_extend = qdepth < params_.quiescence_max_depth - params_.q_extension_margin;
   for (int i = 0; i < count; ++i) {
     pick_best(moves, count, i);
     const Move move = moves[i].move;
 
-    if (in_check) {
-      // Once one reply to the check is safe, a few quiet ones are enough.
-      if (!full_width_ && !is_tactical(move) && best_score > -kMateThreshold &&
-          quiets_searched >= params_.q_evasion_limit && params_.q_evasion_limit < kNoLimit) {
-        continue;
-      }
-      quiets_searched += !is_tactical(move);
-    } else if (promotion_piece(move) == PieceType::None) {
+    // Every reply to a check is searched: stopping after the first safe quiet one lost Elo.
+    if (!in_check && promotion_piece(move) == PieceType::None) {
       // What the exchange wins, back out of scoreTactical().
       const int see_score = (moves[i].score - mvv_lva(move)) / 10000;
       const bool late = i >= params_.q_move_limit && params_.q_move_limit < kNoLimit;

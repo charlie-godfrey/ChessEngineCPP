@@ -163,6 +163,8 @@ So the harm the rehearsal found in those four (1024 network, 20,000 nodes) does 
 They were switched off in pairs, so one of a pair could still be harmful: the on/off run, step 3,
 is to look at each one again, at 40,000 nodes.
 
+`q_evasion_limit` was removed on 25 December 2026 (`plan-3750.md`, section 13).
+
 **Tuning**: 45 settings, 30,000 pairs at 40,000 nodes, rate 0.35, started 24 December 15:33
 (`build/tune1536/tune.sh`; the same command continues it). Left out: the yes-or-no settings and
 small counts in `except.txt`. The upper limits of `rfp_margin`, `razor_margin` and
