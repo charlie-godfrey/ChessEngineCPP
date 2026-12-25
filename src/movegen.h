@@ -28,4 +28,30 @@ bool isLegalMove(const Position& position, Move move);
 // Whether a legal move checks the opponent, worked out without playing it.
 bool givesCheck(const Position& position, Move move);
 
+// givesCheck() for many moves of one position: finds the squares from which each kind of
+// piece would check, and the pieces that stand in the way of a check, only once, when
+// first needed.
+class CheckSquares {
+ public:
+  bool givenBy(const Position& position, Move move) {
+    if (promotion_piece(move) != PieceType::None ||
+        any_flag(move_flags(move), MoveFlags::EnPassant) ||
+        any_flag(move_flags(move), MoveFlags::Castle)) {
+      return givesCheck(position, move);
+    }
+    if (king_ < 0) find(position);
+    const int from = square_index(from_square(move));
+    const int to = square_index(to_square(move));
+    if (squares_[static_cast<int>(piece_type_of(moved_piece(move)))] >> to & 1) return true;
+    // A piece in the way uncovers a check unless it stays on the line.
+    return (blockers_ >> from & 1) && !(LineBB[king_][from] >> to & 1);
+  }
+
+ private:
+  void find(const Position& position);
+  int king_ = -1;  // The enemy king's square, or -1 before the first use.
+  Bitboard squares_[6];
+  Bitboard blockers_;
+};
+
 }  // namespace aurora

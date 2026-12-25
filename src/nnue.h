@@ -80,6 +80,8 @@ bool load(std::istream& in);
 // The network built into the engine. NNUE still has to be enabled.
 bool loadDefault();
 bool isLoaded();
+// Different after every successful load.
+std::uint32_t networkId();
 void setEnabled(bool enabled);
 
 namespace detail {

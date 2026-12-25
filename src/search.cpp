@@ -22,11 +22,6 @@ constexpr int kPieceValues[] = {100, 320, 330, 500, 900, 20000};
 
 constexpr int piece_value(PieceType type) { return kPieceValues[static_cast<int>(type)]; }
 
-int eval_for_side(const Position& position) {
-  const int raw = evaluate(position);
-  return position.side_to_move() == Color::White ? raw : -raw;
-}
-
 // Mate scores count from the root in the search but from the node in the table,
 // so that one entry is right for every path that reaches it.
 int score_from_tt(int score, int ply) {
@@ -115,6 +110,7 @@ void Search::clear() {
 }
 
 void Search::clearHistories() {
+  eval_cache_.clear();
   history_ = {};
   capture_history_ = {};
   std::fill(continuation_.begin(), continuation_.end(), std::array<PieceTo, 64>{});
@@ -220,8 +216,23 @@ std::array<std::size_t, 5> Search::correctionSlots(const Position& position) con
   return slots;
 }
 
-int Search::evaluateCorrected(const Position& position, int ply) const {
-  return corrected(position, eval_for_side(position), ply);
+// The evaluation from the side to move's view, before any correction.
+int Search::rawEvaluation(const Position& position) {
+  const auto evaluate_now = [&] {
+    const int score = evaluate(position);
+    return position.side_to_move() == Color::White ? score : -score;
+  };
+  if (!nnue::enabled()) return evaluate_now();  // The other evaluation is not kept.
+  int score = eval_cache_.find(position.key());
+  if (score == EvalCache::kMiss) {
+    score = evaluate_now();
+    eval_cache_.store(position.key(), score);
+  }
+  return score;
+}
+
+int Search::evaluateCorrected(const Position& position, int ply) {
+  return corrected(position, rawEvaluation(position), ply);
 }
 
 namespace {
@@ -334,6 +345,7 @@ void Search::makeMove(Position& position, Move move, Undo& undo) {
   key_history_.push_back(position.key());
   doMove(position, move, undo);
   tt_->prefetch(position.key());
+  eval_cache_.prefetch(position.key());
 }
 
 void Search::unmakeMove(Position& position, Move move, const Undo& undo) {
@@ -603,7 +615,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
       moves[count++] = {move, score};
     }
   } else {
-    raw_eval = tt_hit && tt_entry.eval != kNoEval ? tt_entry.eval : eval_for_side(position);
+    raw_eval = tt_hit && tt_entry.eval != kNoEval ? tt_entry.eval : rawEvaluation(position);
     int stand_pat = corrected(position, raw_eval, ply);
     // A hash score is a better guess than the evaluation where its bound allows.
     if (params_.tt_eval && tt_hit && !isMateScore(tt_score_q(tt_entry, ply)) &&
@@ -639,6 +651,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     }
   }
 
+  CheckSquares checks;
   constexpr int kNoLimit = 8;  // The move limits' value for "off".
   int quiets_searched = 0;
   const bool may_extend = qdepth < params_.quiescence_max_depth - params_.q_extension_margin;
@@ -660,7 +673,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
       const bool hopeless = futility_base + see_score <= alpha && !isMateScore(alpha);
       const bool recapture = ply >= 1 && stack_[ply - 1].move != kNullMove &&
                              to_square(move) == to_square(stack_[ply - 1].move);
-      if ((late || hopeless) && !recapture && !givesCheck(position, move)) {
+      if ((late || hopeless) && !recapture && !checks.givenBy(position, move)) {
         if (hopeless) best_score = std::max(best_score, futility_base + see_score);
         continue;
       }
@@ -828,9 +841,28 @@ class Search::MovePicker {
     if (hash_move_ == kNullMove || is_tactical(hash_move_)) search_.findThreats(position_, ply_);
     const Color us = position_.side_to_move();
     current_ = end_ = losing_;
+    // As quietHistory(), with the tables that are the same for every move found only once.
+    static const PieceTo kNoHistory{};
+    std::array<const PieceTo*, 4> tables = {
+        &search_.pawn_history_[search_.stack_[ply_].pawn_slot], &kNoHistory, &kNoHistory,
+        &kNoHistory};
+    int found = 1;
+    for (int back : {1, 2, 4}) {
+      if (back > ply_) break;
+      const Move earlier = search_.stack_[ply_ - back].move;
+      if (earlier == kNullMove) continue;
+      tables[found++] = &search_.continuation_[static_cast<int>(moved_piece(earlier))]
+                                              [square_index(to_square(earlier))];
+    }
+    const auto& history = search_.history_[static_cast<int>(us)];
     for (std::size_t i = 0; i < list.size(); ++i) {
-      if (list[i] == hash_move_) continue;
-      moves_[end_++] = {list[i], search_.quietHistory(us, list[i], ply_)};
+      const Move move = list[i];
+      if (move == hash_move_) continue;
+      const int to = square_index(to_square(move));
+      const int piece = static_cast<int>(moved_piece(move));
+      int score = history[search_.threatIndex(move, ply_)][square_index(from_square(move)) * 64 + to];
+      for (const PieceTo* table : tables) score += (*table)[piece][to];
+      moves_[end_++] = {move, score};
     }
   }
 
@@ -936,7 +968,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   // The hash table keeps the raw evaluation; the correction is applied fresh.
   int raw_eval = kNoEval;
   if (!in_check && excluded == kNullMove) {
-    raw_eval = tt_hit && tt_entry.eval != kNoEval ? tt_entry.eval : eval_for_side(position);
+    raw_eval = tt_hit && tt_entry.eval != kNoEval ? tt_entry.eval : rawEvaluation(position);
   }
   int correction = 0;  // A big one marks a position that is hard to judge.
   const int static_eval = in_check                ? 0
@@ -1114,6 +1146,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   int best_score = -kScoreInfinity;
   Move best_move = kNullMove;
   int move_number = 0;  // Not counting the hash move.
+  CheckSquares checks;
   MoveList quiets_tried, captures_tried;
 
   // The quiet histories are updated by threat, so a quiet hash move needs them now;
@@ -1179,7 +1212,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       }
       reduction = std::clamp(fine_reduction / 1024, 0, std::max(0, new_depth - 1));
     }
-    if ((prune || reduction > 0) && givesCheck(position, move)) {
+    if ((prune || reduction > 0) && checks.givenBy(position, move)) {
       prune = false;
       reduction = std::clamp((fine_reduction - 1024) / 1024, 0, std::max(0, new_depth - 1));
     }
@@ -1326,6 +1359,10 @@ Move Search::iterate(Position& position, const SearchLimits& limits, int first_d
   const bool has_previous_score = last_score_valid_ && !isMateScore(last_completed_score_);
   const int previous_score = last_completed_score_;
   startNewSearch();
+  if (eval_cache_network_ != nnue::networkId()) {
+    eval_cache_.clear();
+    eval_cache_network_ = nnue::networkId();
+  }
   last_score_key_ = position.key();
   last_score_valid_ = false;
   last_root_move_ = kNullMove;

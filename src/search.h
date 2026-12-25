@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eval_cache.h"
 #include "large_pages.h"
 #include "move.h"
 #include "params.h"
@@ -170,6 +171,8 @@ class Search {
   Move root_raised_ = kNullMove;
 
   std::shared_ptr<TranspositionTable> tt_;
+  EvalCache eval_cache_;
+  std::uint32_t eval_cache_network_ = 0;  // The network whose scores it holds.
   std::vector<std::unique_ptr<Search>> helpers_;
   std::atomic<std::uint64_t> nodes_searched_{0};
   ZobristKey last_score_key_ = 0;
@@ -229,7 +232,8 @@ class Search {
   void findPawnSlot(const Position& position, int ply);  // Into the stack.
   int quietHistory(Color color, Move move, int ply) const;
   std::array<std::size_t, 5> correctionSlots(const Position& position) const;
-  int evaluateCorrected(const Position& position, int ply) const;
+  int rawEvaluation(const Position& position);
+  int evaluateCorrected(const Position& position, int ply);
   // `correction`, if given, is set to the learned part of the change.
   int corrected(const Position& position, int raw, int ply, int* correction = nullptr) const;
   void updateCorrection(const Position& position, int difference, int depth, int ply);

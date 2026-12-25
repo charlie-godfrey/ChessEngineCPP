@@ -593,12 +593,33 @@ void test_forced_move_is_quick() {
 
 }  // namespace
 
+void test_eval_cache() {
+  using namespace aurora;
+  EvalCache cache;
+  const ZobristKey key = 0x123456789abcdef0ull;
+  CHECK(cache.find(key) == EvalCache::kMiss);
+  CHECK(cache.find(0) == EvalCache::kMiss);
+  for (const int score : {-20000, -1, 0, 1, 20000}) {
+    cache.store(key, score);
+    CHECK(cache.find(key) == score);
+  }
+  // Another key for the same entry is not mistaken for this one, and takes its place.
+  const ZobristKey other = key ^ (1ull << 16);
+  CHECK(cache.find(other) == EvalCache::kMiss);
+  cache.store(other, 7);
+  CHECK(cache.find(other) == 7 && cache.find(key) == EvalCache::kMiss);
+  cache.clear();
+  CHECK(cache.find(other) == EvalCache::kMiss);
+  std::cout << "[OK] Remembered evaluations\n";
+}
+
 int main() {
   std::cout << "Running search tests...\n\n";
   
   test_transposition_table_basic();
   test_transposition_table_replace();
   test_transposition_table_clear();
+  test_eval_cache();
   test_search_basic();
   test_search_transposition_table_usage();
   test_search_mate_detection();

@@ -64,6 +64,7 @@ void check_consistency(aurora::Position& position, int depth) {
   CHECK(staged.size() == pseudo.size());
 
   std::size_t expected_tactical = 0;
+  CheckSquares checks;
   for (std::size_t i = 0; i < legal.size(); ++i) {
     const Move move = legal[i];
     const PieceType promotion = promotion_piece(move);
@@ -75,6 +76,7 @@ void check_consistency(aurora::Position& position, int depth) {
     CHECK(contains(staged, move));
 
     const bool predicted = givesCheck(position, move);
+    CHECK(checks.givenBy(position, move) == predicted);
     const std::string before = position.toFEN();
     const ZobristKey key = position.key();
     Undo undo;

@@ -648,4 +648,28 @@ bool givesCheck(const Position& position, Move move) {
          (magic::rookAttacks(king, occ) & (rooks | queens) & stayed);
 }
 
+void CheckSquares::find(const Position& position) {
+  const Color us = position.side_to_move();
+  king_ = square_index(position.king_square(opposite(us)));
+  const Bitboard occ = position.occ_all();
+  const Bitboard queens = position.pieces(us, PieceType::Queen);
+  squares_[static_cast<int>(PieceType::Pawn)] =
+      attacks::PawnAtt[static_cast<int>(opposite(us))][king_];
+  squares_[static_cast<int>(PieceType::Knight)] = attacks::KnightAtt[king_];
+  const Bitboard diagonal = magic::bishopAttacks(king_, occ);
+  const Bitboard straight = magic::rookAttacks(king_, occ);
+  squares_[static_cast<int>(PieceType::Bishop)] = diagonal;
+  squares_[static_cast<int>(PieceType::Rook)] = straight;
+  squares_[static_cast<int>(PieceType::Queen)] = diagonal | straight;
+  squares_[static_cast<int>(PieceType::King)] = 0;
+  blockers_ = 0;
+  Bitboard snipers =
+      (magic::BishopRays[king_] & (position.pieces(us, PieceType::Bishop) | queens)) |
+      (magic::RookRays[king_] & (position.pieces(us, PieceType::Rook) | queens));
+  while (snipers) {
+    const Bitboard between = BetweenBB[king_][pop_lsb(snipers)] & occ;
+    if (between && !(between & (between - 1))) blockers_ |= between;
+  }
+}
+
 }  // namespace aurora

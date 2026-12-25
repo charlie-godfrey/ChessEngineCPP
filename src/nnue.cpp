@@ -485,6 +485,10 @@ bool isLoaded() {
   return g_network != nullptr;
 }
 
+std::uint32_t networkId() {
+  return g_network_id;
+}
+
 void setEnabled(bool enabled) {
   g_enabled = enabled;
   detail::g_active = g_enabled && isLoaded();
