@@ -416,6 +416,41 @@ void test_search_is_deterministic() {
   std::cout << "[OK] Search is deterministic\n";
 }
 
+void test_eval_diff_history() {
+  aurora::Position position;
+  CHECK(position.setFromFEN("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
+  aurora::SearchParams off;
+  off.eval_diff_history = 0;
+  aurora::Search with, without;
+  without.setParams(off);
+  with.start(position, 10);
+  without.start(position, 10);
+  CHECK(with.nodesSearched() != without.nodesSearched());
+  std::cout << "[OK] Evaluation difference history\n";
+}
+
+// Won endings the network misjudges on its own: it preferred king moves to promoting.
+void test_lone_king_endings() {
+  const auto search = [](const char* fen, int depth, std::string& move) {
+    aurora::Position position;
+    CHECK(position.setFromFEN(fen));
+    aurora::Search search;
+    move = aurora::toUci(search.start(position, depth));
+    return search.getScore(position);
+  };
+  std::string move;
+  search("8/8/5PP1/1k6/3K4/8/8/8 w - - 0 1", 10, move);
+  CHECK(move == "f6f7" || move == "g6g7");
+  // Lost for the side to move, and won, whichever colour has the queen.
+  CHECK(search("8/8/8/1k6/3K4/8/6Q1/8 b - - 0 1", 2, move) < -2500);
+  CHECK(search("8/8/8/1K6/3k4/8/6q1/8 b - - 0 1", 2, move) > 2500);
+  // Two knights, or bishops on one colour, cannot force mate: no such score.
+  CHECK(search("8/8/8/1k6/3K4/8/8/5NN1 w - - 0 1", 2, move) < 2500);
+  CHECK(search("8/8/2k5/8/3K4/8/8/5BB1 w - - 0 1", 2, move) > 2500);
+  CHECK(search("8/8/2k5/8/3K4/7B/8/5B2 w - - 0 1", 2, move) < 2500);
+  std::cout << "[OK] Endings against a lone king\n";
+}
+
 void test_search_tactics() {
   struct Tactic { const char* fen; const char* best; int depth; };
   const Tactic tactics[] = {
@@ -577,6 +612,8 @@ int main() {
   test_search_quiescence();
   test_search_repetition_history();
   test_search_is_deterministic();
+  test_eval_diff_history();
+  test_lone_king_endings();
   test_search_tactics();
   test_search_draws();
   test_stopped_search_leaves_clean_state();

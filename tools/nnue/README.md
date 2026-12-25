@@ -1,18 +1,18 @@
 # Training the NNUE evaluation
 
 Each side's view of the board has 768 inputs (piece, colour and square) for each of
-3 king zones, mirrored so that its king is on files a-d, feeding one layer of 1024.
+12 king zones, mirrored so that its king is on files a-d, feeding one layer of 1536.
 One of 32 output heads, chosen from the number of pieces, the queens and the pawn
 layout much as Stockfish does, gives the score. `src/nnue_format.h` defines it once
 for the engine and these tools, and `aurora_eval_tests` checks that both compute the
 same score.
 
 The width is set when building, with `-DAURORA_NNUE_ACC_DIM=` (a multiple of 256),
-and the engine and trainer must be built with the same width. The built-in network
-is 1024 wide, trained on 1.9 billion positions. Its held-out loss is 0.00784,
-against 0.00839 for the same design at 512 wide. It evaluates more slowly, so it
-only drew with the 512-wide network until the search was retuned for it; after
-that it scored +739 =566 -695 (+7 Elo, -5 to 20) at 2s+0.02s.
+and the king zones with `-DAURORA_NNUE_KING_ZONES=`; the engine and trainer must be built
+with the same values. The built-in network is 1536 wide with 12 king zones. It was trained
+with bullet on a GPU, on about 50 billion positions of Stockfish data, not with the trainer
+here. Against the 1024-wide network with 8 zones before it, trained here, it scored
++120 Elo (109 to 131) over 1,500 games at 8s+0.08s.
 
 Training uses all CPU threads. At 1024 wide it takes about 4 hours per 2 billion
 positions on a 4-core laptop. `-DAURORA_MARCH_NATIVE=ON` makes both the trainer's

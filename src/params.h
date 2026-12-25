@@ -9,67 +9,67 @@ namespace aurora {
 // Margins are in centipawns. searchParamList() names them all for the JSON files
 // and the tuning tools.
 struct SearchParams {
-  int aspiration_window = 28;
+  int aspiration_window = 16;
 
   int rfp_max_depth = 8;  // Reverse futility pruning.
-  int rfp_margin = 140;    // Per depth.
-  int razor_margin = 361;  // Per depth.
-  int futility_margin_per_depth = 118;
-  int probcut_margin = 220;
-  int null_lead_divisor = 200;  // The null move search is a ply shallower per this much lead.
+  int rfp_margin = 90;    // Per depth.
+  int razor_margin = 467;  // Per depth.
+  int futility_margin_per_depth = 53;
+  int probcut_margin = 206;
+  int null_lead_divisor = 175;  // The null move search is a ply shallower per this much lead.
 
   int lmp_base = 11;
   int lmp_depth_sq_coeff = 1;
 
   int lmr_min_depth = 3;
   int lmr_move_threshold = 1;
-  int lmr_base = 50;      // Hundredths of a ply.
-  int lmr_divisor = 154;  // Hundredths. Larger reduces late moves less.
-  int lmr_history_divisor = 10190;  // History worth one ply of reduction.
-  int lmr_not_improving = 1024;     // Extra reduction, in 1024ths of a ply.
-  int lmr_cut_node = 1024;          // The same where a cutoff is expected.
+  int lmr_base = 61;      // Hundredths of a ply.
+  int lmr_divisor = 180;  // Hundredths. Larger reduces late moves less.
+  int lmr_history_divisor = 10464;  // History worth one ply of reduction.
+  int lmr_not_improving = 869;     // Extra reduction, in 1024ths of a ply.
+  int lmr_cut_node = 741;          // The same where a cutoff is expected.
 
-  int singular_margin = 43;  // Per depth, in sixteenths of a centipawn.
+  int singular_margin = 33;  // Per depth, in sixteenths of a centipawn.
 
-  int history_bonus = 87;  // Per depth.
-  int history_bonus_max = 980;
-  int correction_weight = 80;
-  int see_quiet_margin = 13;     // Quiet moves losing more than this * depth^2 are skipped.
-  int see_capture_margin = 126;  // Captures losing more than this * depth are skipped.
+  int history_bonus = 157;  // Per depth.
+  int history_bonus_max = 1085;
+  int correction_weight = 66;
+  int see_quiet_margin = 10;     // Quiet moves losing more than this * depth^2 are skipped.
+  int see_capture_margin = 91;  // Captures losing more than this * depth are skipped.
 
   // Added 22 December 2026, untuned. Each can be tuned to "off": the comment says how.
   // Singular extensions: +2 when the rest fall this far below the singular beta, +3
   // further still (quiet hash moves only); at most se_max_double of them on a line.
-  int se_double_margin = 20;   // Off at the maximum.
-  int se_triple_margin = 120;  // Off at the maximum.
+  int se_double_margin = 15;   // Off at the maximum.
+  int se_triple_margin = 115;  // Off at the maximum.
   int se_max_double = 8;       // 0 = off.
   int se_negative = 2;         // Plies taken off the hash move when even it is not needed (0 = off).
   int se_cut_negative = 1;     // The same at an expected cut node (0 = off).
   // Late move reductions, in 1024ths of a ply (0 = off).
-  int lmr_ttpv = 1024;        // Less on lines that were a PV.
-  int lmr_tt_capture = 512;   // More for quiet moves when the hash move is a capture.
-  int lmr_cutoffs = 1024;     // More when the other moves here keep being refuted.
+  int lmr_ttpv = 737;        // Less on lines that were a PV.
+  int lmr_tt_capture = 141;   // More for quiet moves when the hash move is a capture.
+  int lmr_cutoffs = 660;     // More when the other moves here keep being refuted.
   // Hindsight: a ply more after a big reduction that was not needed, a ply less
   // when both sides' evaluations say the position is quiet.
   int hindsight_extension = 1;      // 0 = off.
-  int hindsight_margin = 200;       // Off at the maximum.
+  int hindsight_margin = 121;       // Off at the maximum.
   int tt_eval = 1;                  // Use the hash score as the evaluation where its bound allows (0 = off).
-  int rfp_blend = 512;              // Reverse futility returns this share (/1024) of the way back to beta (0 = off).
+  int rfp_blend = 496;              // Reverse futility returns this share (/1024) of the way back to beta (0 = off).
   int nmp_verify_depth = 14;        // Verify null move cutoffs from this depth (off at the maximum).
   int nmp_tt_guard = 1;             // No null move when the hash says the score is below beta (0 = off).
-  int nmp_depth_margin = 0;         // Null move allowed from beta - this * depth + nmp_base (0, 0 = as before).
-  int nmp_base = 0;
+  int nmp_depth_margin = 2;         // Null move allowed from beta - this * depth + nmp_base (0, 0 = as before).
+  int nmp_base = 32;
   int hist_prune_depth = 4;         // Prune quiet moves with bad history up to this depth (0 = off).
-  int hist_prune_margin = 3000;     // Per depth.
+  int hist_prune_margin = 1335;     // Per depth.
   int history_threats = 1;          // Split quiet history by whether from and to are attacked (0 = off).
   // More correction histories (0 = off): minor pieces, major pieces, and by the
   // move that led here.
-  int correction_minor = 40;
-  int correction_major = 40;
-  int correction_continuation = 60;
-  int q_standpat_blend = 512;       // Stand pat above beta returns this share (/1024) back to beta (0 = off).
-  int q_see_margin = 0;             // Quiescence skips captures losing more than this.
-  int fifty_scale = 200;            // Evaluation times (fifty_scale - halfmove clock) / fifty_scale (off at the maximum).
+  int correction_minor = 50;
+  int correction_major = 32;
+  int correction_continuation = 32;
+  int q_standpat_blend = 655;       // Stand pat above beta returns this share (/1024) back to beta (0 = off).
+  int q_see_margin = 28;             // Quiescence skips captures losing more than this.
+  int fifty_scale = 359;            // Evaluation times (fifty_scale - halfmove clock) / fifty_scale (off at the maximum).
 
   // A second group, not yet tuned here: the starting values are the tuned ones of
   // Stockfish, Reckless and PlentyChess (22 December 2026), converted to Aurora's
@@ -79,25 +79,27 @@ struct SearchParams {
   int q_move_limit = 2;
   int q_evasion_limit = 1;
   int q_evasion_history = 1;    // Order the quiet replies to a check by history (0 = off).
-  int q_futility_margin = 100;  // Skip captures that end up this far short of alpha (off at the maximum).
+  int q_futility_margin = 85;  // Skip captures that end up this far short of alpha (off at the maximum).
   // Late move reductions: less where the evaluation has been wrong, in 1024ths of a
   // ply per centipawn of correction, and the share (/1024) of the usual history bonus
   // given when a reduced move does better than expected (0 = off).
-  int lmr_correction = 12;
-  int lmr_research_bonus = 850;
+  int lmr_correction = 9;
+  int lmr_research_bonus = 844;
   // History in the other pruning rules, each per 8192 of history: centipawns, moves
   // in eighths, and centipawns for quiet moves and for captures (0 = off).
-  int futility_history = 120;
-  int lmp_history = 5;
-  int see_history = 200;
-  int see_capture_history = 200;
+  int futility_history = 136;
+  int lmp_history = 67;
+  int see_history = 222;
+  int see_capture_history = 190;
   // Evaluation: up with a lot of material and down with little, by this share (/1024)
   // at the extremes; and a lean, in centipawns at most, towards the side that the
   // last iteration found to be ahead (0 = off).
-  int material_scale = 120;
-  int optimism = 16;
+  int material_scale = 110;
+  int optimism = 4;
 
-  int delta_margin = 445;
+  int eval_diff_history = 15;  // History per centipawn a quiet move changed the evaluation by (0 = off).
+
+  int delta_margin = 476;
   int quiescence_max_depth = 14;
   int q_check_extension = 1;
   int q_extension_margin = 2;

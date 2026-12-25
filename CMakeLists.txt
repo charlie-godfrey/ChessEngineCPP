@@ -11,9 +11,12 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(AURORA_ENABLE_LTO "Enable link-time optimization" OFF)
+set(AURORA_PROFILE "" CACHE STRING
+    "Profile-guided build with GCC: generate, then use, in one build folder; see tools/build_fast.sh")
+set_property(CACHE AURORA_PROFILE PROPERTY STRINGS "" generate use)
 option(AURORA_TUNE "Offer the search parameters as UCI options" OFF)
-set(AURORA_NNUE_ACC_DIM 1024 CACHE STRING "Width of each side of the NNUE network")
-set(AURORA_NNUE_KING_ZONES 8 CACHE STRING "King zones of the NNUE network: 8, 12, or 3 as in earlier networks")
+set(AURORA_NNUE_ACC_DIM 1536 CACHE STRING "Width of each side of the NNUE network")
+set(AURORA_NNUE_KING_ZONES 12 CACHE STRING "King zones of the NNUE network: 8, 12, or 3 as in earlier networks")
 set(AURORA_NETWORK ${CMAKE_CURRENT_SOURCE_DIR}/networks/aurora.nnue CACHE FILEPATH
     "Network built into the engine; must match AURORA_NNUE_ACC_DIM")
 option(AURORA_MARCH_NATIVE "Enable -march=native (GCC/Clang)" OFF)
@@ -83,6 +86,21 @@ target_compile_definitions(aurora_engine PUBLIC AURORA_NNUE_ACC_DIM=${AURORA_NNU
                            AURORA_NNUE_KING_ZONES=${AURORA_NNUE_KING_ZONES})
 if(AURORA_TUNE)
   target_compile_definitions(aurora_engine PRIVATE AURORA_TUNE)
+endif()
+# The compiler arranges the code by how often each part really runs. The profile is kept
+# next to the object files, so both steps must use the same build folder.
+if(AURORA_PROFILE)
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    message(FATAL_ERROR "AURORA_PROFILE needs GCC")
+  elseif(AURORA_PROFILE STREQUAL "generate")
+    target_compile_options(aurora_engine PRIVATE -fprofile-generate -fprofile-update=atomic)
+    target_link_options(aurora_engine PUBLIC -fprofile-generate)
+  elseif(AURORA_PROFILE STREQUAL "use")
+    # Code the benchmark never reached is still optimised for speed, not for size.
+    target_compile_options(aurora_engine PRIVATE -fprofile-use -fprofile-partial-training -Wno-missing-profile)
+  else()
+    message(FATAL_ERROR "AURORA_PROFILE is generate or use, not ${AURORA_PROFILE}")
+  endif()
 endif()
 
 add_executable(aurora_cli src/aurora_cli.cpp)

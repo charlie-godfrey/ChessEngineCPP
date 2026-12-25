@@ -236,6 +236,34 @@ int total_material(const Position& position) {
   }
   return total;
 }
+
+// A side with only its king left against a queen, a rook, or two pieces that can force
+// mate has lost. The network hardly saw such positions in training and scores them below
+// the pawns that became the queen, so they get a score of their own: higher as the lone
+// king nears the edge and the winning king nears it. 0 for every other position.
+int won_against_lone_king(const Position& position) {
+  const Color us = position.side_to_move();
+  const Color loser = popcount(position.occ(us)) == 1 ? us : opposite(us);
+  if (popcount(position.occ(loser)) != 1) return 0;
+  const Color winner = opposite(loser);
+
+  constexpr Bitboard kDarkSquares = 0xAA55AA55AA55AA55ull;
+  const Bitboard bishops = position.pieces(winner, PieceType::Bishop);
+  const bool can_mate = position.pieces(winner, PieceType::Queen) != 0 ||
+                        position.pieces(winner, PieceType::Rook) != 0 ||
+                        (bishops != 0 && position.pieces(winner, PieceType::Knight) != 0) ||
+                        ((bishops & kDarkSquares) != 0 && (bishops & ~kDarkSquares) != 0);
+  if (!can_mate) return 0;
+
+  const int lost_king = square_index(position.king_square(loser));
+  const int king = square_index(position.king_square(winner));
+  const auto from_centre = [](int line) { return line > 3 ? line - 4 : 3 - line; };
+  const int edge = from_centre(lost_king & 7) + from_centre(lost_king >> 3);
+  const int distance = std::max(std::abs((lost_king & 7) - (king & 7)),
+                                std::abs((lost_king >> 3) - (king >> 3)));
+  const int score = 3000 + total_material(position) + 40 * edge + 20 * (7 - distance);
+  return winner == us ? score : -score;
+}
 }  // namespace
 
 // The static evaluation: the network's, scaled by the material left, leaning towards
@@ -262,6 +290,7 @@ int Search::corrected(const Position& position, int raw, int ply, int* correctio
     value += raw * params_.material_scale / 1024 * (2 * material - kFullMaterial) / kFullMaterial +
              optimism_[stm] * material / kFullMaterial;
   }
+  if (const int won = won_against_lone_king(position); won != 0) value = won;
   const int fifty = params_.fifty_scale;
   if (fifty > 0) value = value * std::max(0, fifty - position.halfmove_clock()) / fifty;
   return std::clamp(value, -kMateThreshold + 1, kMateThreshold - 1);
@@ -915,6 +944,20 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
                                                   : corrected(position, raw_eval, ply, &correction);
   stack_[ply].static_eval = static_eval;
   const bool improving = !in_check && ply >= 2 && static_eval > stack_[ply - 2].static_eval;
+
+  // The opponent's last move did well if the evaluation went its way, which is known
+  // before searching anything.
+  if (params_.eval_diff_history != 0 && !in_check && excluded == kNullMove && ply >= 1 &&
+      !stack_[ply - 1].in_check && stack_[ply - 1].move != kNullMove &&
+      !is_tactical(stack_[ply - 1].move)) {
+    const Move previous = stack_[ply - 1].move;
+    // Both evaluations are from the side to move's view. The 19 makes up for moving
+    // away from having the move.
+    const int gain = std::clamp(-(static_eval + stack_[ply - 1].static_eval), -60, 55) + 19;
+    nudge(history_[static_cast<int>(opposite(us))][threatIndex(previous, ply - 1)]
+                  [square_index(from_square(previous)) * 64 + square_index(to_square(previous))],
+          gain * params_.eval_diff_history, kHistoryLimit);
+  }
 
   // The evaluation the pruning below uses: the hash score where its bound says it
   // is closer to the truth than the static evaluation.
