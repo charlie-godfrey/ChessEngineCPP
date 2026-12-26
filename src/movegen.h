@@ -33,6 +33,12 @@ bool givesCheck(const Position& position, Move move);
 // first needed.
 class CheckSquares {
  public:
+  // Only whether the piece itself would check, for a move that is not a promotion.
+  bool direct(const Position& position, Move move) {
+    if (king_ < 0) find(position);
+    return squares_[static_cast<int>(piece_type_of(moved_piece(move)))] >>
+               square_index(to_square(move)) & 1;
+  }
   bool givenBy(const Position& position, Move move) {
     if (promotion_piece(move) != PieceType::None ||
         any_flag(move_flags(move), MoveFlags::EnPassant) ||

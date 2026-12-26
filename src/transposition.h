@@ -50,6 +50,8 @@ class TranspositionTable {
   }
 
   void clear();
+  // See SearchParams::tt_replace. Not while a search is running.
+  void setReplaceMargin(int margin) { replace_margin_ = margin; }
   void newSearch() { generation_ = (generation_ + 1) & kGenerationMask; }
   void resize(std::size_t mb);
   std::size_t size() const { return num_buckets_; }
@@ -97,6 +99,7 @@ class TranspositionTable {
   std::size_t num_buckets_ = 0;
   std::size_t index_mask_ = 0;
   std::uint8_t generation_ = 0;
+  int replace_margin_ = 0;
 };
 
 }  // namespace aurora

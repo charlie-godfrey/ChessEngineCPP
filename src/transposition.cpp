@@ -90,7 +90,8 @@ void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int dep
     }
 
     // Same position: never let a shallower result (such as one from quiescence)
-    // replace a deeper one, or a missing move replace a known one.
+    // replace a deeper one, or a missing move replace a known one. With a replace margin
+    // it may, if it is not much shallower, is exact, or the other is from an earlier search.
     if (old.key_check == check) {
       if (bestMove == kNullMove) {
         bestMove = old.best_move;
@@ -98,7 +99,10 @@ void TranspositionTable::store(ZobristKey key, Move bestMove, int score, int dep
       if (eval == kNoEval) {
         eval = old.eval;
       }
-      if (depth < old.depth) {
+      const bool renew = replace_margin_ != 0 && bound != BoundType::None &&
+                         (bound == BoundType::Exact || old.generation != generation_ ||
+                          depth + replace_margin_ + (pv ? 2 : 0) > old.depth);
+      if (depth < old.depth && !renew) {
         old.best_move = bestMove;
         old.eval = static_cast<std::int16_t>(eval);
         write(slot, old);

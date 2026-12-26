@@ -228,6 +228,13 @@ const std::vector<Feature>& featureList() {
     {"material_scale", {{&P::material_scale, 0}}},
     {"optimism", {{&P::optimism, 0}}},
     {"eval_diff_history", {{&P::eval_diff_history, 0}}},
+    {"check_bonus", {{&P::check_bonus, 0}}},
+    {"cont_base", {{&P::cont_base, 0}}},
+    {"see_checks", {{&P::see_checks, 0}}},
+    {"tt_replace", {{&P::tt_replace, 0}}},
+    {"surprise_bonus", {{&P::surprise_bonus, 0}}},
+    {"pv_prune", {{&P::pv_prune, 0}}},
+    {"corr_fail_low", {{&P::corr_fail_low, 0}}},
   };
   return list;
 }

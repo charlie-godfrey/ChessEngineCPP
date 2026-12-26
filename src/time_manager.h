@@ -26,10 +26,12 @@ inline TimeBudget allocateTime(int time_left, int increment, int moves_to_go, in
   // keeps some of the clock in reserve in a long game.
   const double pool =
       std::max(left / 4.0, left + (increment > 0 ? 0.6 : 1.0) * (increment - overhead / 2.0) * (horizon - 1.0));
-  // The share grows as the game goes on, since fewer moves remain.
+  // The share grows as the game goes on, since fewer moves remain and time left over at
+  // the end is worth nothing. With this limit the clock still holds two increments after
+  // move 110 at 2min+1s if every move takes 1.15 times its soft limit.
   const double share = moves_to_go > 0
                            ? 0.75 / horizon
-                           : std::min(0.0235 + 0.0001 * move_number, 0.026);
+                           : std::min(0.0235 + 0.0004 * move_number, 0.030);
   const double soft = std::min(pool * share, left * (moves_to_go == 1 ? 0.7 : 0.35));
   const double hard = std::min(soft * 5.0, left * 0.7);
   return {std::max(1, static_cast<int>(soft)), std::max(1, static_cast<int>(hard))};

@@ -98,6 +98,19 @@ struct SearchParams {
 
   int eval_diff_history = 15;  // History per centipawn a quiet move changed the evaluation by (0 = off).
 
+  // Move ordering: history added for a quiet check that loses at most 75 centipawns (0 = off).
+  int check_bonus = 8192;
+  // Continuation histories shrink by this share (/1024) of the sum over the earlier moves,
+  // instead of each by its own size (0 = off).
+  int cont_base = 1024;
+  int see_checks = 1;  // Checks that lose too much material are pruned like other moves.
+  // Hash table: a result replaces one of the same position up to about this many plies
+  // deeper, and any that is from an earlier search or not exact when this one is (0 = off).
+  int tt_replace = 4;
+  int surprise_bonus = 1;  // Bigger history changes when the evaluation did not see the cutoff coming.
+  int pv_prune = 1;        // Skip late quiet moves at PV nodes too, except at the root.
+  int corr_fail_low = 1;   // Learn from a node that failed low even if its best move is a capture.
+
   int delta_margin = 476;
   int quiescence_max_depth = 14;
   int q_check_extension = 1;

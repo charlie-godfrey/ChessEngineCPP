@@ -66,6 +66,7 @@ Search::Search() : Search(std::make_shared<TranspositionTable>()) {}
 
 Search::Search(std::shared_ptr<TranspositionTable> tt)
     : continuation_(12), pawn_history_(kPawnHistorySize), correction_(5), tt_(std::move(tt)) {
+  tt_->setReplaceMargin(params_.tt_replace);
   buildLmrTable();
 }
 
@@ -73,6 +74,7 @@ Search::~Search() = default;
 
 void Search::setParams(const SearchParams& params) {
   params_ = params;
+  tt_->setReplaceMargin(params.tt_replace);
   buildLmrTable();
   for (auto& helper : helpers_) helper->setParams(params);
 }
@@ -173,13 +175,31 @@ void Search::updateQuietHistories(Color color, Move move, int bonus, int ply) {
 }
 
 void Search::updateContinuation(Move move, int bonus, int ply) {
+  std::int16_t* entries[3];
+  int count = 0;
+  int sum = 0;
   for (int back : {1, 2, 4}) {
     if (back > ply) break;
     const Move earlier = stack_[ply - back].move;
     if (earlier == kNullMove) continue;
-    nudge(continuation_[static_cast<int>(moved_piece(earlier))][square_index(to_square(earlier))]
-                       [static_cast<int>(moved_piece(move))][square_index(to_square(move))],
-          bonus, kHistoryLimit);
+    std::int16_t& entry =
+        continuation_[static_cast<int>(moved_piece(earlier))][square_index(to_square(earlier))]
+                     [static_cast<int>(moved_piece(move))][square_index(to_square(move))];
+    entries[count++] = &entry;
+    sum += entry;
+  }
+  for (int i = 0; i < count; ++i) {
+    std::int16_t& entry = *entries[i];
+    if (params_.cont_base == 0) {
+      nudge(entry, bonus, kHistoryLimit);
+      continue;
+    }
+    // The sum is what the search uses, so it decides how much is left to learn. The entry
+    // can then pass the limit.
+    const int step = std::clamp(bonus, -kHistoryLimit, kHistoryLimit);
+    const int base = entry + (sum - entry) * params_.cont_base / 1024;
+    entry = static_cast<std::int16_t>(std::clamp(
+        entry + step - base * std::abs(step) / kHistoryLimit, -kHistoryLimit, kHistoryLimit));
   }
 }
 
@@ -809,6 +829,9 @@ class Search::MovePicker {
         if (current_ < end_) {
           pick_best(moves_, end_, current_);
           score_ = moves_[current_].score;
+          if (search_.params_.check_bonus != 0) {
+            score_ = (score_ >> 1) - (score_ & 1) * search_.params_.check_bonus;
+          }
           return moves_[current_++].move;
         }
         stage_ = Stage::Losing;
@@ -890,6 +913,18 @@ class Search::MovePicker {
       int score = history[search_.threatIndex(move, ply_)][square_index(from_square(move)) * 64 + to];
       for (const PieceTo* table : tables) score += (*table)[piece][to];
       moves_[end_++] = {move, score};
+    }
+    // Safe checks first. The lowest bit marks them, so that next() can take the bonus out
+    // again: the pruning rules go by the history alone.
+    if (const int bonus = search_.params_.check_bonus; bonus != 0) {
+      CheckSquares checks;
+      for (int i = current_; i < end_; ++i) {
+        const Move move = moves_[i].move;
+        const bool safe_check =
+            promotion_piece(move) == PieceType::None && checks.direct(position_, move) &&
+            search_.see(position_, from_square(move), to_square(move), true) >= -75;
+        moves_[i].score = 2 * (moves_[i].score + (safe_check ? bonus : 0)) + safe_check;
+      }
     }
   }
 
@@ -1193,7 +1228,8 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     const bool have_safe_move = best_score > -kMateThreshold;
 
     bool prune = false;
-    if (may_reduce && !is_capture(move) && !pv_node && have_safe_move) {
+    if (may_reduce && !is_capture(move) && (!pv_node || (params_.pv_prune && !root)) &&
+        have_safe_move) {
       int move_limit = params_.lmp_base + params_.lmp_depth_sq_coeff * depth * depth;
       if (!improving) move_limit /= 2;
       const int history = picker.quietScore();
@@ -1206,6 +1242,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
               (depth <= params_.hist_prune_depth &&
                history < -params_.hist_prune_margin * depth);
     }
+    bool condemned = false;  // Pruned even if it gives check.
     // SEE pruning: skip moves that lose material outright near the leaves.
     if (!prune && !root && !full_width_ && !in_check && !is_hash_move &&
         have_safe_move && depth <= 8 && promotion_piece(move) == PieceType::None) {
@@ -1215,7 +1252,10 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
                                     captureHistory(move) * params_.see_capture_history / 8192
                               : -params_.see_quiet_margin * depth * depth -
                                     picker.quietScore() * params_.see_history / 8192);
-      prune = picker.seeOf(move) < threshold;
+      const int see_score = picker.seeOf(move);
+      prune = see_score < threshold;
+      condemned = params_.see_checks && prune &&
+                  (is_capture(move) || see_score < -params_.see_capture_margin * depth);
     }
     int reduction = 0;
     int fine_reduction = 0;  // In 1024ths of a ply.
@@ -1239,7 +1279,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       }
       reduction = std::clamp(fine_reduction / 1024, 0, std::max(0, new_depth - 1));
     }
-    if ((prune || reduction > 0) && checks.givenBy(position, move)) {
+    if (!condemned && (prune || reduction > 0) && checks.givenBy(position, move)) {
       prune = false;
       reduction = std::clamp((fine_reduction - 1024) / 1024, 0, std::max(0, new_depth - 1));
     }
@@ -1306,15 +1346,19 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       if (root) root_raised_ = move;
       if (score >= beta) {
         ++stack_[ply].cutoffs;
-        updateCutoffTables(us, move, depth, ply);
+        // The evaluation was no sign of this, so there is more to learn.
+        const bool surprise = params_.surprise_bonus && !in_check && static_eval <= score;
+        const int history_depth = depth + surprise;
+        updateCutoffTables(us, move, history_depth, ply);
         if (!is_tactical(move)) {
-          const int malus = std::min(params_.history_bonus * depth, params_.history_bonus_max);
+          const int malus =
+              std::min(params_.history_bonus * history_depth, params_.history_bonus_max);
           for (std::size_t n = 0; n < quiets_tried.size(); ++n) {
             updateQuietHistories(us, quiets_tried[n], -malus, ply);
           }
         }
         for (std::size_t n = 0; n < captures_tried.size(); ++n) {
-          updateCaptureHistory(captures_tried[n], depth, false);
+          updateCaptureHistory(captures_tried[n], history_depth, false);
         }
         break;
       }
@@ -1334,7 +1378,8 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   if (excluded != kNullMove) {
     return best_score;  // Not the whole position, so not for the tables below.
   }
-  if (!in_check && !isMateScore(best_score) && !is_tactical(best_move) &&
+  if (!in_check && !isMateScore(best_score) &&
+      (!is_tactical(best_move) || (params_.corr_fail_low && bound == BoundType::Upper)) &&
       !(bound == BoundType::Lower && best_score <= static_eval) &&
       !(bound == BoundType::Upper && best_score >= static_eval)) {
     updateCorrection(position, best_score - static_eval, depth, ply);
