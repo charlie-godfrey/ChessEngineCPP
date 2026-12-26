@@ -150,6 +150,19 @@ void test_nnue_incremental_updates() {
   std::cout << "[OK] NNUE incremental updates\n";
 }
 
+// The same for the built-in network, the only one here whose threat weights are not zero.
+void test_built_in_network_updates() {
+  CHECK(nnue::loadDefault());
+  nnue::setEnabled(true);
+  for (const char* fen : kFens) {
+    Position position;
+    CHECK(position.setFromFEN(fen));
+    check_incremental(position, 2);
+  }
+  nnue::setEnabled(false);
+  std::cout << "[OK] Built-in network incremental updates\n";
+}
+
 // The engine must compute the network that was trained.
 void test_engine_matches_trainer() {
   int lowest = 0;
@@ -241,13 +254,15 @@ void test_gradients() {
     const float below = nnue_tools::forward(model, features, acc);
     model.values[i] = original;
     // A unit sitting exactly where its activation stops changing has a different
-    // slope on each side; the computed gradient must then match one of them.
+    // slope on each side, and a step that passes that point measures a mix of the two;
+    // the computed gradient must then lie between them.
     const float rising = (above - centre) / kStep;
     const float falling = (centre - below) / kStep;
     const float computed = gradient.values[i];
     const bool smooth = std::abs(rising - falling) < 0.03f;
     if (smooth ? std::abs((rising + falling) / 2 - computed) >= 0.03f
-               : std::min(std::abs(rising - computed), std::abs(falling - computed)) >= 0.03f) {
+               : computed <= std::min(rising, falling) - 0.03f ||
+                     computed >= std::max(rising, falling) + 0.03f) {
       std::cout << "  gradient " << i << ": computed " << computed << ", measured " << rising
                 << " above and " << falling << " below\n";
       ++mismatches;
@@ -381,6 +396,7 @@ int main() {
   test_default_network();
   test_nnue_loading();
   test_nnue_incremental_updates();
+  test_built_in_network_updates();
   test_engine_matches_trainer();
   test_gradients();
   test_column_passes();

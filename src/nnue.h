@@ -38,6 +38,19 @@ struct Accumulator {
   Delta delta;  // Change from the previous entry; unused in the first one.
   std::array<std::uint8_t, 2> view{};      // kingView() for each side
   std::array<bool, 2> computed{false, false};
+#if AURORA_NNUE_THREAT_DIM > 0
+  // The sums of the threat inputs for each side, filled in only for positions that are
+  // evaluated, and the board they stand for. See threats.h.
+  alignas(64) std::array<std::array<std::int16_t, kThreatDim>, 2> threat_values;
+  alignas(64) std::array<std::uint8_t, 64> board;  // The Piece on each square; set with the sums.
+  std::array<bool, 2> threats_computed{false, false};
+#endif
+  void forget() {
+    computed = {false, false};
+#if AURORA_NNUE_THREAT_DIM > 0
+    threats_computed = {false, false};
+#endif
+  }
 };
 
 // One accumulator per move made, so undoing a move is just a pop. Entries are only
@@ -54,6 +67,24 @@ struct RefreshCache {
   std::uint32_t network_id = 0;
 };
 
+#if AURORA_NNUE_THREAT_DIM > 0
+// The last positions whose threats were summed, for each side and each way round it sees
+// the board: a search often evaluates several continuations of one position in a row.
+struct ThreatCache {
+  static constexpr std::size_t kRecent = 4;
+  struct Entry {
+    alignas(64) std::array<std::int16_t, kThreatDim> values;
+    alignas(64) std::array<std::uint8_t, 64> board;
+  };
+  struct Recent {
+    std::array<Entry, kRecent> entries;
+    std::size_t next = 0;
+  };
+  std::array<std::array<Recent, 2>, 2> recent;  // [perspective][king on e-h]
+  std::uint32_t network_id = 0;
+};
+#endif
+
 // Each entry records the board it stands for, so a cache is right for any position.
 // Copies start without one rather than share it, as copies may go to other threads.
 class CacheSlot {
@@ -64,6 +95,9 @@ class CacheSlot {
   CacheSlot(CacheSlot&&) noexcept = default;
   CacheSlot& operator=(CacheSlot&&) noexcept = default;
   std::unique_ptr<RefreshCache> cache;  // Made on first use.
+#if AURORA_NNUE_THREAT_DIM > 0
+  std::unique_ptr<ThreatCache> threats;
+#endif
 };
 
 struct NnueState {

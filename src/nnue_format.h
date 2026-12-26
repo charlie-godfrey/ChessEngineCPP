@@ -42,6 +42,15 @@ constexpr int kOutputBuckets = 32;
 constexpr int kAccDim = AURORA_NNUE_ACC_DIM;
 static_assert(kAccDim > 0 && kAccDim % 256 == 0);
 
+// Threat inputs: which piece attacks which, from where to where. Their weights reach only
+// the first kThreatDim / 2 units of each half of the accumulator; 0 leaves them out.
+#ifndef AURORA_NNUE_THREAT_DIM
+#define AURORA_NNUE_THREAT_DIM 0
+#endif
+constexpr int kThreatDim = AURORA_NNUE_THREAT_DIM;
+static_assert(kThreatDim % 256 == 0 && kThreatDim <= kAccDim);
+constexpr int kThreatFeatures = 59808;
+
 constexpr int kHidden = 16;  // Units in the hidden layer of each head.
 constexpr int kL2Inputs = 2 * kHidden;
 constexpr int kL2 = 32;      // Units in the second layer of each head.

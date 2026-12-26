@@ -15,10 +15,11 @@ set(AURORA_PROFILE "" CACHE STRING
     "Profile-guided build with GCC: generate, then use, in one build folder; see tools/build_fast.sh")
 set_property(CACHE AURORA_PROFILE PROPERTY STRINGS "" generate use)
 option(AURORA_TUNE "Offer the search parameters as UCI options" OFF)
-set(AURORA_NNUE_ACC_DIM 1536 CACHE STRING "Width of each side of the NNUE network")
+set(AURORA_NNUE_ACC_DIM 1024 CACHE STRING "Width of each side of the NNUE network")
 set(AURORA_NNUE_KING_ZONES 12 CACHE STRING "King zones of the NNUE network: 8, 12, or 3 as in earlier networks")
+set(AURORA_NNUE_THREAT_DIM 512 CACHE STRING "Units of the NNUE network that the threat inputs reach; 0 leaves them out")
 set(AURORA_NETWORK ${CMAKE_CURRENT_SOURCE_DIR}/networks/aurora.nnue CACHE FILEPATH
-    "Network built into the engine; must match AURORA_NNUE_ACC_DIM")
+    "Network built into the engine; must match the three values above")
 option(AURORA_MARCH_NATIVE "Enable -march=native (GCC/Clang)" OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -83,7 +84,8 @@ target_include_directories(aurora_engine PUBLIC
 )
 target_link_libraries(aurora_engine PUBLIC Threads::Threads)
 target_compile_definitions(aurora_engine PUBLIC AURORA_NNUE_ACC_DIM=${AURORA_NNUE_ACC_DIM}
-                           AURORA_NNUE_KING_ZONES=${AURORA_NNUE_KING_ZONES})
+                           AURORA_NNUE_KING_ZONES=${AURORA_NNUE_KING_ZONES}
+                           AURORA_NNUE_THREAT_DIM=${AURORA_NNUE_THREAT_DIM})
 if(AURORA_TUNE)
   target_compile_definitions(aurora_engine PRIVATE AURORA_TUNE)
 endif()

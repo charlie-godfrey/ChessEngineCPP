@@ -53,6 +53,8 @@ class Position {
   // `square` must be a real square, not Square::None.
   Piece piece_on(Square square) const { return piece_on_[square_index(square)]; }
 
+  const Piece* board() const { return piece_on_.data(); }  // [square]
+
   Bitboard pieces(Color color, PieceType type) const {
     return by_piece_[static_cast<int>(color) * 6 + static_cast<int>(type)];
   }

@@ -3,6 +3,9 @@
 #include "bitboard.h"
 #include "large_pages.h"
 #include "position.h"
+#if AURORA_NNUE_THREAT_DIM > 0
+#include "threats.h"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -46,6 +49,9 @@ struct Network {
   // Inputs addActive() may sum in int32 before converting: as many as this
   // network's largest hidden weight allows without overflow (at least 2).
   int flush_inputs = 2;
+#if AURORA_NNUE_THREAT_DIM > 0
+  alignas(64) std::array<std::array<std::int8_t, kThreatDim>, kThreatFeatures> threat_weights;
+#endif
 };
 
 // Far beyond any real evaluation, and safely below the mate scores.
@@ -181,7 +187,7 @@ void start(NnueState& state, int white_view, int black_view) {
   if (state.stack.empty()) {
     state.stack.emplace_back();
   }
-  state.stack[0].computed = {false, false};
+  state.stack[0].forget();
   state.stack[0].view = {static_cast<std::uint8_t>(white_view),
                          static_cast<std::uint8_t>(black_view)};
   state.size = 1;
@@ -190,7 +196,7 @@ void start(NnueState& state, int white_view, int black_view) {
 const Accumulator& current_accumulator(const Position& position, NnueState& state) {
   if (state.network_id != g_network_id) {
     for (Accumulator& acc : state.stack) {
-      acc.computed = {false, false};
+      acc.forget();
     }
     state.network_id = g_network_id;
   }
@@ -223,6 +229,193 @@ const Accumulator& current_accumulator(const Position& position, NnueState& stat
   }
   return stack[last];
 }
+
+#if AURORA_NNUE_THREAT_DIM > 0
+// As update(), for the narrower int8 rows of the threats. src null means zeros.
+void updateThreats(const std::int16_t* src, std::int16_t* dst, const std::int8_t* const* adds,
+                   int add_count, const std::int8_t* const* subs, int sub_count) {
+#if defined(__AVX2__)
+  constexpr int kRegs = 8;
+  constexpr int kBlock = kRegs * 16;
+  const auto wide = [](const std::int8_t* p) {
+    return _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(p)));
+  };
+  for (int b = 0; b < kThreatDim; b += kBlock) {
+    __m256i r[kRegs];
+    for (int k = 0; k < kRegs; ++k) {
+      r[k] = src ? _mm256_load_si256(reinterpret_cast<const __m256i*>(src + b + 16 * k)) : _mm256_setzero_si256();
+    }
+    for (int a = 0; a < add_count; ++a) {
+      for (int k = 0; k < kRegs; ++k) r[k] = _mm256_add_epi16(r[k], wide(adds[a] + b + 16 * k));
+    }
+    for (int a = 0; a < sub_count; ++a) {
+      for (int k = 0; k < kRegs; ++k) r[k] = _mm256_sub_epi16(r[k], wide(subs[a] + b + 16 * k));
+    }
+    for (int k = 0; k < kRegs; ++k) _mm256_store_si256(reinterpret_cast<__m256i*>(dst + b + 16 * k), r[k]);
+  }
+#else
+  for (int i = 0; i < kThreatDim; ++i) {
+    int v = src ? src[i] : 0;
+    for (int a = 0; a < add_count; ++a) v += adds[a][i];
+    for (int a = 0; a < sub_count; ++a) v -= subs[a][i];
+    dst[i] = static_cast<std::int16_t>(v);
+  }
+#endif
+}
+
+// A stored board as bitboards, and the squares on which two boards differ.
+ThreatBoard threatBoard(const std::array<std::uint8_t, 64>& board) {
+  const auto where = [&](auto... pieces) {
+#if defined(__AVX2__)
+    const __m256i low = _mm256_load_si256(reinterpret_cast<const __m256i*>(board.data()));
+    const __m256i high = _mm256_load_si256(reinterpret_cast<const __m256i*>(board.data() + 32));
+    __m256i a = _mm256_setzero_si256(), b = _mm256_setzero_si256();
+    ((a = _mm256_or_si256(a, _mm256_cmpeq_epi8(low, _mm256_set1_epi8(static_cast<char>(pieces)))),
+      b = _mm256_or_si256(b, _mm256_cmpeq_epi8(high, _mm256_set1_epi8(static_cast<char>(pieces))))), ...);
+    return static_cast<Bitboard>(static_cast<std::uint32_t>(_mm256_movemask_epi8(a))) |
+           static_cast<Bitboard>(static_cast<std::uint32_t>(_mm256_movemask_epi8(b))) << 32;
+#else
+    Bitboard found = 0;
+    for (int s = 0; s < 64; ++s) found |= static_cast<Bitboard>(((board[static_cast<std::size_t>(s)] == pieces) || ...)) << s;
+    return found;
+#endif
+  };
+  const Bitboard occ = ~where(static_cast<int>(Piece::None));
+  const Bitboard no_king = occ & ~where(5, 11);
+  return {board.data(), occ, no_king, no_king & ~where(4, 10), where(1, 3, 7, 9)};
+}
+
+Bitboard differences(const std::array<std::uint8_t, 64>& a, const std::array<std::uint8_t, 64>& b) {
+#if defined(__AVX2__)
+  const auto half = [&](int at) {
+    return static_cast<std::uint32_t>(_mm256_movemask_epi8(
+        _mm256_cmpeq_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(a.data() + at)),
+                          _mm256_load_si256(reinterpret_cast<const __m256i*>(b.data() + at)))));
+  };
+  return ~(static_cast<Bitboard>(half(32)) << 32 | half(0));
+#else
+  Bitboard found = 0;
+  for (std::size_t s = 0; s < 64; ++s) found |= static_cast<Bitboard>(a[s] != b[s]) << s;
+  return found;
+#endif
+}
+
+// Brings the threat sums of the last entry up to date, from the most similar of the boards
+// at hand that this side sees the same way round: the nearest earlier entry that has its
+// sums and the positions evaluated last. From nothing if none is similar.
+void computeThreats(const Position& position, NnueState& state) {
+  constexpr std::size_t kLookBack = 12;
+  constexpr int kMostChanged = 8;  // Squares; with more, start from nothing.
+  auto& stack = state.stack;
+  const std::size_t last = state.size - 1;
+  Accumulator& acc = stack[last];
+  if (acc.threats_computed[0] && acc.threats_computed[1]) return;
+  static_assert(sizeof(Piece) == 1);
+  std::memcpy(acc.board.data(), position.board(), 64);
+
+  auto& cache = state.cache_slot.threats;
+  if (!cache) cache = std::make_unique<ThreatCache>();
+  if (cache->network_id != g_network_id) {
+    cache->network_id = g_network_id;
+    for (auto& side : cache->recent) {
+      for (auto& way : side) {
+        for (auto& entry : way.entries) {  // The empty board has no threats.
+          entry.values.fill(0);
+          entry.board.fill(static_cast<std::uint8_t>(Piece::None));
+        }
+      }
+    }
+  }
+
+  const ThreatBoard now = threatBoard(acc.board);
+  std::uint32_t added[256], removed[256];
+  int added_count = 0, removed_count = 0;
+  bool listed = false;
+  Bitboard listed_changed = 0;  // What `added` and `removed` are against.
+  const std::array<std::uint8_t, 64>* listed_board = nullptr;
+  const std::int8_t* plus[2][256];
+  const std::int8_t* minus[2][256];
+  int plus_count[2] = {0, 0}, minus_count[2] = {0, 0};
+  const std::int16_t* source[2] = {nullptr, nullptr};
+  for (int p = 0; p < 2; ++p) {
+    if (acc.threats_computed[p]) continue;
+    const int way = acc.view[p] & 1;
+    const std::array<std::uint8_t, 64>* board = nullptr;
+    const std::int16_t* values = nullptr;
+    Bitboard changed = 0;
+    int fewest = kMostChanged + 1;
+    const auto consider = [&](const std::array<std::uint8_t, 64>& other, const std::int16_t* sums) {
+      const Bitboard different = differences(other, acc.board);
+      if (const int count = popcount(different); count < fewest) {
+        fewest = count;
+        changed = different;
+        board = &other;
+        values = sums;
+      }
+    };
+    for (std::size_t i = last; i-- > 0 && last - i <= kLookBack;) {
+      if (stack[i].threats_computed[p] && (stack[i].view[p] & 1) == way) {
+        consider(stack[i].board, stack[i].threat_values[p].data());
+        break;
+      }
+    }
+    for (const auto& entry : cache->recent[p][way].entries) consider(entry.board, entry.values.data());
+
+    // Both sides often start from one board, though not from one copy of it.
+    const bool same = listed && (board ? listed_board && listed_changed == changed && differences(*listed_board, *board) == 0
+                                       : !listed_board);
+    if (!same) {
+      added_count = removed_count = 0;
+      if (board) {
+        compareThreats(threatBoard(*board), now, changed, added, added_count, removed, removed_count);
+      } else {
+        added_count = listThreats(now, added);
+      }
+      listed = true;
+      listed_changed = changed;
+      listed_board = board;
+    }
+    source[p] = values;
+    const int flip = (p == 1 ? 56 : 0) ^ (way != 0 ? 7 : 0);
+    const auto collect = [&](const std::uint32_t* keys, int count, const std::int8_t** rows, int& n) {
+      for (int k = 0; k < count; ++k) {
+        const int index = kThreatLookup(keys[k], p, flip);
+        if (index < 0) continue;
+        const std::int8_t* row = g_network->threat_weights[static_cast<std::size_t>(index)].data();
+#if defined(__GNUC__) || defined(__clang__)
+        for (int at = 0; at < kThreatDim; at += 64) __builtin_prefetch(row + at, 0, 3);
+#endif
+        rows[n++] = row;
+      }
+    };
+    collect(added, added_count, plus[p], plus_count[p]);
+    collect(removed, removed_count, minus[p], minus_count[p]);
+  }
+  for (int p = 0; p < 2; ++p) {
+    if (acc.threats_computed[p]) continue;
+    updateThreats(source[p], acc.threat_values[p].data(), plus[p], plus_count[p], minus[p], minus_count[p]);
+    acc.threats_computed[p] = true;
+    auto& recent = cache->recent[p][acc.view[p] & 1];
+    auto& entry = recent.entries[recent.next];
+    recent.next = (recent.next + 1) % ThreatCache::kRecent;
+    entry.values = acc.threat_values[p];
+    entry.board = acc.board;
+  }
+}
+
+// out = the pieces' and the threats' sums, for the units of one half the threats reach.
+void combine(const std::int16_t* pieces, const std::int16_t* threats, std::int16_t* out) {
+#if defined(__AVX2__)
+  for (int k = 0; k < kThreatDim / 2; k += 16) {
+    _mm256_store_si256(reinterpret_cast<__m256i*>(out + k),
+                       _mm256_adds_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(pieces + k)),
+                                         _mm256_load_si256(reinterpret_cast<const __m256i*>(threats + k))));
+  }
+#else
+  for (int k = 0; k < kThreatDim / 2; ++k) out[k] = static_cast<std::int16_t>(std::clamp(pieces[k] + threats[k], -32768, 32767));
+#endif
+}
+#endif
 
 // Bit k is set when first[k] and second[k] are both positive, for 64 values of each.
 std::uint64_t bothPositive(const std::int16_t* first, const std::int16_t* second) {
@@ -269,10 +462,10 @@ constexpr int kHalf = kAccDim / 2;
 // values[i + kHalf] are both positive: usually only a few percent. Each byte of the
 // mask writes 8 slots and the list grows by its number of bits, which needs no
 // branch per value; `inputs` needs 8 spare slots at the end. Returns the length.
-int listActive(const Side& values, std::uint16_t* inputs) {
+int listActive(const std::int16_t* first, const std::int16_t* second, int units, std::uint16_t* inputs) {
   int count = 0;
-  for (int block = 0; block < kHalf; block += 64) {
-    const std::uint64_t mask = bothPositive(values.data() + block, values.data() + kHalf + block);
+  for (int block = 0; block < units; block += 64) {
+    const std::uint64_t mask = bothPositive(first + block, second + block);
     for (std::uint64_t rest = mask; rest; rest &= ~(std::uint64_t{0xff} << (std::countr_zero(rest) & ~7))) {
       const int byte = std::countr_zero(rest) >> 3;
       const unsigned bits = static_cast<unsigned>(mask >> (8 * byte)) & 0xff;
@@ -293,12 +486,12 @@ int listActive(const Side& values, std::uint16_t* inputs) {
 
 // Adds each listed activation, clamp(values[i] / kQA, 0, 1) times the same for
 // values[i + kHalf], times its hidden weights to `z`.
-void addActive(const std::uint16_t* inputs, int count, const Side& values,
+void addActive(const std::uint16_t* inputs, int count, const std::int16_t* first, const std::int16_t* second,
                const UnitWeights* weights, Units& z) {
   static_assert(kHidden == 16);
   constexpr float kScale = 1.0f / (static_cast<float>(kQA) * kQA * kQH);
   const auto activation = [&](int i) {
-    const int product = std::min<int>(values[i], kQA) * std::min<int>(values[i + kHalf], kQA);
+    const int product = std::min<int>(first[i], kQA) * std::min<int>(second[i], kQA);
     return static_cast<float>(product) * kScale;
   };
 #if defined(__AVX2__)
@@ -314,7 +507,7 @@ void addActive(const std::uint16_t* inputs, int count, const Side& values,
   const int flush = g_network->flush_inputs;
   constexpr float kIntScale = static_cast<float>(1 << kShift) * kScale;
   const auto act = [&](int i) {
-    const int product = std::min<int>(values[i], kQA) * std::min<int>(values[i + kHalf], kQA);
+    const int product = std::min<int>(first[i], kQA) * std::min<int>(second[i], kQA);
     return (product + (1 << (kShift - 1))) >> kShift;
   };
   const auto row = [&](int i) {
@@ -405,6 +598,9 @@ bool load(std::istream& in) {
   const NnueHeader expected;
   NnueHeader header;
   in.read(reinterpret_cast<char*>(&header), sizeof(header));
+  // Version 9 is version 8 followed by int32 kThreatDim and the threat weights.
+  const bool with_threats = kThreatDim > 0 && header.version == 9;
+  if (with_threats) header.version = expected.version;
   if (!in || std::memcmp(&header, &expected, sizeof(header)) != 0) {
     return false;
   }
@@ -434,6 +630,16 @@ bool load(std::istream& in) {
   read(network->output_weights.data(), sizeof(network->output_weights));
   read(network->output_bias.data(), sizeof(network->output_bias));
   read(network->head.data(), sizeof(network->head));
+#if AURORA_NNUE_THREAT_DIM > 0
+  if (with_threats) {
+    std::int32_t dim = 0;
+    read(&dim, sizeof(dim));
+    if (dim != kThreatDim) return false;
+    read(network->threat_weights.data(), sizeof(network->threat_weights));
+  } else {  // A network from before them: threats that change nothing.
+    std::memset(network->threat_weights.data(), 0, sizeof(network->threat_weights));
+  }
+#endif
   if (!in || in.peek() != std::istream::traits_type::eof()) {
     return false;
   }
@@ -520,7 +726,7 @@ void push(NnueState& state, const Delta& delta, const Position& position) {
   Accumulator& next = state.stack[state.size++];
   next.delta = delta;
   next.view = {static_cast<std::uint8_t>(white_view), static_cast<std::uint8_t>(black_view)};
-  next.computed = {false, false};
+  next.forget();
 #if defined(__GNUC__) || defined(__clang__)
   // The position is probably evaluated soon: start fetching the weights that takes.
   for (int p = 0; p < 2; ++p) {
@@ -541,6 +747,9 @@ void pop(NnueState& state) {
 
 int evaluate(const Position& position) {
   const Accumulator& acc = current_accumulator(position, position.nnue_state());
+#if AURORA_NNUE_THREAT_DIM > 0
+  computeThreats(position, position.nnue_state());
+#endif
   const int stm = static_cast<int>(position.side_to_move());
   const auto officers = [&](Color color) {
     return popcount(position.occ(color) & ~position.pieces(color, PieceType::Pawn) &
@@ -558,9 +767,24 @@ int evaluate(const Position& position) {
   Units z = g_network->hidden_bias[bucket];
   alignas(64) std::array<std::uint16_t, kHalf + 8> inputs;
   for (int side = 0; side < 2; ++side) {
-    const Side& values = acc.values[side == 0 ? stm : stm ^ 1];
-    const int count = listActive(values, inputs.data());
-    addActive(inputs.data(), count, values, weights.data() + side * kHalf, z);
+    const int view = side == 0 ? stm : stm ^ 1;
+    const std::int16_t* pieces = acc.values[view].data();
+    const UnitWeights* rows = weights.data() + side * kHalf;
+#if AURORA_NNUE_THREAT_DIM > 0
+    constexpr int kReach = kThreatDim / 2;
+    alignas(64) std::int16_t sums[2][kReach];
+    for (int half = 0; half < 2; ++half) {
+      combine(pieces + half * kHalf, acc.threat_values[view].data() + half * kReach, sums[half]);
+    }
+    addActive(inputs.data(), listActive(sums[0], sums[1], kReach, inputs.data()), sums[0], sums[1], rows, z);
+#else
+    constexpr int kReach = 0;
+#endif
+    if constexpr (kReach < kHalf) {
+      const std::int16_t* first = pieces + kReach;
+      const std::int16_t* second = pieces + kHalf + kReach;
+      addActive(inputs.data(), listActive(first, second, kHalf - kReach, inputs.data()), first, second, rows + kReach, z);
+    }
   }
   // As nnue::tail(), input by input.
   alignas(64) std::array<float, kL2> u = g_network->l2_bias[bucket];
