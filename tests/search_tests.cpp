@@ -613,6 +613,61 @@ void test_eval_cache() {
   std::cout << "[OK] Remembered evaluations\n";
 }
 
+void test_contempt() {
+  using namespace aurora;
+  Search search;
+  SearchLimits limits;
+  limits.max_depth = 6;
+  const auto score = [&](const char* fen, int contempt, bool analysis = false) {
+    Position position;
+    CHECK(position.setFromFEN(fen));
+    search.setContempt(contempt);
+    search.clear();
+    limits.analysis = analysis;
+    search.start(position, limits);
+    return search.getScore(position);
+  };
+  // Taking the pawn is a dead draw, and everything else loses. Either colour to move.
+  for (const char* fen : {"7k/8/8/8/8/8/1p6/K7 w - - 0 1", "k7/1P6/8/8/8/8/8/7K b - - 0 1"}) {
+    CHECK(score(fen, 0) == 0);
+    CHECK(score(fen, 30) == -30);
+    CHECK(score(fen, -30) == 30);
+    CHECK(score(fen, 30, true) == 0);
+  }
+  // With all the pieces on, the side to move likes its position better.
+  const char* start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+  const int level = score(start, 0);
+  CHECK(score(start, 60) > level + 20);
+  CHECK(score(start, -60) < level - 20);
+  CHECK(score(start, 0) == level);
+  std::cout << "[OK] Contempt\n";
+}
+
+void test_drawn_endings() {
+  using namespace aurora;
+  Search search;
+  const auto score = [&](const char* fen, int depth) {
+    Position position;
+    CHECK(position.setFromFEN(fen));
+    search.clear();
+    SearchLimits limits;
+    limits.max_depth = depth;
+    search.start(position, limits);
+    return search.getScore(position);
+  };
+  // The bishop never reaches the corner the pawns promote on, for all four corners.
+  for (const char* fen : {"7k/8/8/7P/8/4K3/4B3/8 w - - 0 1", "k7/8/8/P7/P7/4K3/3B4/8 w - - 0 1",
+                          "8/4b3/4k3/7p/8/8/8/7K b - - 0 1", "8/3b4/4k3/p7/8/8/8/K7 b - - 0 1"}) {
+    CHECK(score(fen, 6) == 0);
+  }
+  // The right bishop, a pawn on another file, a king too far away: still winning.
+  for (const char* fen : {"7k/8/8/7P/8/4K3/3B4/8 w - - 0 1", "7k/8/8/6PP/8/4K3/4B3/8 w - - 0 1",
+                          "8/8/8/7P/k7/4K3/4B3/8 w - - 0 1", "8/4b3/4k3/p7/8/8/8/K7 b - - 0 1"}) {
+    CHECK(score(fen, 6) > 300);
+  }
+  std::cout << "[OK] Drawn endings\n";
+}
+
 int main() {
   std::cout << "Running search tests...\n\n";
   
@@ -637,6 +692,8 @@ int main() {
   test_lone_king_endings();
   test_search_tactics();
   test_search_draws();
+  test_contempt();
+  test_drawn_endings();
   test_stopped_search_leaves_clean_state();
   test_time_limit();
   test_time_budget();

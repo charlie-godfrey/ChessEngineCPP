@@ -77,12 +77,20 @@ void Search::setParams(const SearchParams& params) {
   for (auto& helper : helpers_) helper->setParams(params);
 }
 
+void Search::setContempt(int centipawns) {
+  if (centipawns == contempt_) return;
+  contempt_ = centipawns;
+  for (auto& helper : helpers_) helper->contempt_ = centipawns;
+  clear();  // Scores found with the old value are not comparable.
+}
+
 void Search::setThreads(int count) {
   helpers_.resize(static_cast<std::size_t>(std::max(1, count) - 1));
   for (auto& helper : helpers_) {
     if (!helper) {
       helper.reset(new Search(tt_));
       helper->setParams(params_);
+      helper->contempt_ = contempt_;
     }
   }
 }
@@ -275,11 +283,34 @@ int won_against_lone_king(const Position& position) {
   const int score = 3000 + total_material(position) + 40 * edge + 20 * (7 - distance);
   return winner == us ? score : -score;
 }
+
+// Rook pawns on one file, perhaps with bishops that never reach the square they promote
+// on, cannot win once the lone king is on that corner or next to it. Material alone does
+// not show it, and the network calls most of these endings won.
+bool is_corner_draw(const Position& position) {
+  const Color loser = popcount(position.occ(Color::White)) == 1 ? Color::White : Color::Black;
+  if (popcount(position.occ(loser)) != 1) return false;
+  const Color winner = opposite(loser);
+  const Bitboard pawns = position.pieces(winner, PieceType::Pawn);
+  const Bitboard bishops = position.pieces(winner, PieceType::Bishop);
+  if (pawns == 0 || popcount(position.occ(winner)) != popcount(pawns | bishops) + 1) return false;
+
+  constexpr Bitboard kFileA = 0x0101010101010101ull;
+  constexpr Bitboard kDarkSquares = 0xAA55AA55AA55AA55ull;
+  const bool on_a = (pawns & ~kFileA) == 0;
+  if (!on_a && (pawns & ~(kFileA << 7)) != 0) return false;
+  const int corner = (on_a ? 0 : 7) + (winner == Color::White ? 56 : 0);
+  const bool dark_corner = (kDarkSquares >> corner & 1) != 0;
+  if ((bishops & (dark_corner ? kDarkSquares : ~kDarkSquares)) != 0) return false;
+
+  const int king = square_index(position.king_square(loser));
+  return std::abs((king & 7) - (corner & 7)) <= 1 && std::abs((king >> 3) - (corner >> 3)) <= 1;
+}
 }  // namespace
 
 // The static evaluation: the network's, scaled by the material left, leaning towards
 // the side that is ahead, corrected by how far off it has been in similar positions,
-// then drawn towards 0 as the fifty-move limit nears.
+// then drawn towards the score of a draw as the fifty-move limit nears.
 int Search::corrected(const Position& position, int raw, int ply, int* correction) const {
   const auto slots = correctionSlots(position);
   const int stm = static_cast<int>(position.side_to_move());
@@ -303,7 +334,10 @@ int Search::corrected(const Position& position, int raw, int ply, int* correctio
   }
   if (const int won = won_against_lone_king(position); won != 0) value = won;
   const int fifty = params_.fifty_scale;
-  if (fifty > 0) value = value * std::max(0, fifty - position.halfmove_clock()) / fifty;
+  if (fifty > 0) {
+    const int draw = drawScore(position);
+    value = draw + (value - draw) * std::max(0, fifty - position.halfmove_clock()) / fifty;
+  }
   return std::clamp(value, -kMateThreshold + 1, kMateThreshold - 1);
 }
 
@@ -565,13 +599,13 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
   if (shouldAbort()) {
     return 0;
   }
-  if (position.hasInsufficientMaterial()) {
-    return kScoreDraw;
+  if (position.hasInsufficientMaterial() || is_corner_draw(position)) {
+    return drawScore(position);
   }
 
   const bool in_check = position.inCheck(position.side_to_move());
   if (ply >= kMaxPly - 1) {
-    return in_check ? kScoreDraw : evaluateCorrected(position, ply);
+    return in_check ? drawScore(position) : evaluateCorrected(position, ply);
   }
 
   constexpr int kQsearchDepth = -1;
@@ -895,7 +929,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
 
   if (!root && isRepetition(position, ply)) {
     countNode();
-    return kScoreDraw;
+    return drawScore(position);
   }
   if (depth <= 0 || ply >= kMaxDepth) {
     return quiescence(position, alpha, beta, 0, ply);
@@ -905,8 +939,8 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   }
   if (root) {
     root_best_move_ = kNullMove;
-  } else if (position.hasInsufficientMaterial()) {
-    return kScoreDraw;
+  } else if (position.hasInsufficientMaterial() || is_corner_draw(position)) {
+    return drawScore(position);
   }
 
   const bool in_check = position.inCheck(us);
@@ -919,8 +953,8 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   if (ply + 1 < kMaxPly) stack_[ply + 1].cutoffs = 0;
 
   // A move that repeats an earlier position is available: at least a draw.
-  if (!root && alpha < kScoreDraw && hasUpcomingRepetition(position, ply)) {
-    alpha = kScoreDraw;
+  if (!root && alpha < drawScore(position) && hasUpcomingRepetition(position, ply)) {
+    alpha = drawScore(position);
     if (alpha >= beta) return alpha;
   }
 
@@ -955,7 +989,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       generateLegalMoves(position, evasions);
       if (evasions.empty()) return -kScoreMate + ply;
     }
-    return kScoreDraw;
+    return drawScore(position);
   }
 
   // The hash table keeps the raw evaluation; the correction is applied fresh.
@@ -1291,7 +1325,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
 
   if (best_score == -kScoreInfinity) {
     if (excluded != kNullMove) return alpha;  // The excluded move was the only one.
-    return in_check ? -kScoreMate + ply : kScoreDraw;
+    return in_check ? -kScoreMate + ply : drawScore(position);
   }
 
   const BoundType bound = best_score >= beta            ? BoundType::Lower
@@ -1329,6 +1363,7 @@ Move Search::start(Position& position, const SearchLimits& limits) {
   // table. Only this thread watches the limits and decides on the move.
   SearchLimits helper_limits;
   helper_limits.mate_in = limits.mate_in;
+  helper_limits.analysis = limits.analysis;
   helper_limits.search_moves = limits.search_moves;
   helper_limits.game_history = limits.game_history;
   std::vector<std::thread> threads;
@@ -1363,6 +1398,10 @@ Move Search::iterate(Position& position, const SearchLimits& limits, int first_d
   max_nodes_ = limits.max_nodes == 0 ? 0 : std::max<std::uint64_t>(1, limits.max_nodes / (helpers_.size() + 1));
   hard_time_ms_ = limits.hard_time_ms;
   full_width_ = limits.mate_in > 0;
+
+  const int contempt = limits.analysis || full_width_ ? 0 : contempt_;
+  draw_score_[static_cast<int>(position.side_to_move())] = -contempt;
+  draw_score_[static_cast<int>(opposite(position.side_to_move()))] = contempt;
 
   MoveList legal_moves;
   generateLegalMoves(position, legal_moves);
@@ -1402,8 +1441,8 @@ Move Search::iterate(Position& position, const SearchLimits& limits, int first_d
     const int lean = depth == first_depth
                          ? 0
                          : params_.optimism * prev_score / (std::abs(prev_score) + 70);
-    optimism_[static_cast<int>(position.side_to_move())] = lean;
-    optimism_[static_cast<int>(opposite(position.side_to_move()))] = -lean;
+    optimism_[static_cast<int>(position.side_to_move())] = lean + contempt;
+    optimism_[static_cast<int>(opposite(position.side_to_move()))] = -lean - contempt;
     const auto search_root = [&](int alpha, int beta) {
       return negamax(position, depth, alpha, beta, 0, false, false);
     };

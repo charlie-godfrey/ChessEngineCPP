@@ -152,6 +152,11 @@ void Uci::handleUci() {
   send("option name Ponder type check default false");
   send("option name UseNNUE type check default true");
   send("option name NNUEFile type string default <empty>");
+  send("option name Contempt type spin default 0 min -100 max 100");
+#ifndef AURORA_TUNE  // Which offers it as "optimism".
+  send("option name Optimism type spin default " + std::to_string(SearchParams{}.optimism) +
+       " min 0 max 150");
+#endif
 #ifdef AURORA_TUNE
   for (const SearchParamInfo& info : searchParamList()) {
     send(std::string("option name ") + info.name + " type spin default " +
@@ -273,6 +278,7 @@ void Uci::handleGo(std::istringstream& iss) {
     }
   }
 
+  limits.analysis = infinite;
   limits.game_history = &game_keys_;
   limits.on_depth = [this](const SearchInfo& info) { send(formatInfo(info)); };
 
@@ -347,6 +353,15 @@ void Uci::handleSetOption(std::istringstream& iss) {
     threads = std::clamp(threads, 1, kMaxThreads);
     search_.setThreads(threads);
     send("info string Using " + std::to_string(threads) + (threads == 1 ? " thread" : " threads"));
+  } else if (name == "Contempt") {
+    try { search_.setContempt(std::clamp(std::stoi(value), -100, 100)); } catch (...) {}
+  } else if (name == "Optimism") {
+    SearchParams params = search_.params();
+    try { params.optimism = std::clamp(std::stoi(value), 0, 150); } catch (...) {}
+    if (params.optimism != search_.params().optimism) {
+      search_.setParams(params);
+      search_.clear();  // Scores found with the old value are not comparable.
+    }
   } else if (name == "UseNNUE") {
     std::string lower = value;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });

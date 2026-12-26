@@ -76,6 +76,8 @@ Run (PowerShell):
 | `Threads` | 1 | Search threads; more than one makes results vary from run to run |
 | `Move Overhead` | 10 | Milliseconds kept back each move, with a clock or a fixed time per move, for the GUI; raise it if the engine loses on time |
 | `Ponder` | false | Tells the GUI the engine can think on the opponent's time |
+| `Contempt` | 0 | Centipawns by which a draw counts as worse than level for Aurora, which then also avoids exchanges; for weaker opponents, about 20 to 50. Below 0 it welcomes a draw. Not used in infinite analysis |
+| `Optimism` | 4 | Centipawns, at most, added for the side that is already ahead, more so with more pieces left |
 | `UseNNUE` | true | Use the neural network rather than the hand-crafted evaluation |
 | `NNUEFile` | `<empty>` | Use this network instead of the built-in one |
 

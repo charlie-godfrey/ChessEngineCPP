@@ -283,6 +283,34 @@ void test_nnue_options() {
   std::cout << "[OK] NNUE options\n";
 }
 
+void test_style_options() {
+  Session session;
+  const auto scoreAt = [&](const std::string& fen, const std::string& go) {
+    session.send("position fen " + fen);
+    session.send(go);
+    sleepMs(150);
+    const std::string text = session.stopAndRead();
+    const std::size_t at = text.rfind(" score cp ");
+    CHECK(at != std::string::npos);
+    return std::stoi(text.substr(at + 10));
+  };
+  const std::string draw = "7k/8/8/8/8/8/1p6/K7 w - - 0 1";
+  const std::string ahead = "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+  CHECK(scoreAt(draw, "go depth 4") == 0);
+  const int usual = scoreAt(ahead, "go depth 4");
+  session.send("setoption name Contempt value 40");
+  CHECK(scoreAt(draw, "go depth 4") == -40);
+  CHECK(scoreAt(draw, "go infinite") == 0);  // Analysis leaves it out.
+  session.send("setoption name Threads value 2");
+  CHECK(scoreAt(draw, "go depth 4") == -40);  // A helper made later has it too.
+  session.send("setoption name Threads value 1");
+  session.send("setoption name Contempt value 0");
+  CHECK(scoreAt(draw, "go depth 4") == 0);
+  session.send("setoption name Optimism value 150");
+  CHECK(scoreAt(ahead, "go depth 4") > usual + 50);
+  std::cout << "[OK] Contempt and optimism options\n";
+}
+
 }  // namespace
 
 int main() {
@@ -297,6 +325,7 @@ int main() {
   test_options_during_search();
   test_threads();
   test_nnue_options();
+  test_style_options();
   std::cout << "\nAll UCI tests passed!\n";
   return 0;
 }

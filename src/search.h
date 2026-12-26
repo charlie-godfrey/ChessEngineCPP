@@ -56,6 +56,7 @@ struct SearchLimits {
   int hard_time_ms = 0;         // Abort the search at this point.
   int soft_time_ms = 0;         // Do not start another iteration near this point.
   int mate_in = 0;              // Stop once a mate in this many moves is found.
+  bool analysis = false;        // Judge the position for its own sake: no contempt.
   std::vector<Move> search_moves;  // Only consider these root moves, if any.
   const std::vector<ZobristKey>* game_history = nullptr;
   SearchCallback on_depth = nullptr;
@@ -80,6 +81,12 @@ class Search {
   void setParams(const SearchParams& params);
   const SearchParams& params() const { return params_; }
   std::vector<Move> getPV(const Position& position) const;
+
+  // How many centipawns worse than level a draw is for the side that is to move at the
+  // root, who also gets up to as much added to its evaluation, more with more pieces left.
+  // Below 0, that side is content with a draw. Not while a search is running.
+  void setContempt(int centipawns);
+  int contempt() const { return contempt_; }
 
   // These three may be called from another thread. start() never clears a stop
   // request itself, so one that arrives before the search thread gets going is
@@ -191,6 +198,8 @@ class Search {
   int root_depth_ = 0;  // Of the current iteration.
   // Added to each side's evaluation: see SearchParams::optimism.
   std::array<int, 2> optimism_{};
+  int contempt_ = 0;
+  std::array<int, 2> draw_score_{};  // What a draw is worth to each side in this search.
   // Set once this search must unwind. Scores returned after that are meaningless
   // and must not reach the hash table or the move-ordering tables.
   bool aborted_ = false;
@@ -208,6 +217,9 @@ class Search {
   void unmakeMove(Position& position, Move move, const Undo& undo);
 
   bool shouldAbort();
+  int drawScore(const Position& position) const {
+    return kScoreDraw + draw_score_[static_cast<int>(position.side_to_move())];
+  }
   bool isRepetition(const Position& position, int ply) const;
   // Whether the side to move can repeat an earlier position of the line in one move.
   bool hasUpcomingRepetition(const Position& position, int ply) const;
