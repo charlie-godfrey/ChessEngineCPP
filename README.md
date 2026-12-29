@@ -1,18 +1,17 @@
 # Singularity
 
 A UCI chess engine in C++20, developed under the name Aurora, which the code still uses. It is not
-related to the other engines called Aurora or Singularity. It has magic-bitboard move
+related to any other engines called Aurora or Singularity. It has magic-bitboard move
 generation, a principal variation search with the usual pruning and extensions, and an NNUE evaluation whose network
-(`networks/aurora.nnue`) is built in. A hand-crafted evaluation is also available.
+(`networks/aurora.nnue`) is built in. A hand-crafted evaluation is also available, but is not tuned and is much weaker.
 The tools to tune and [train](tools/nnue/README.md) both are included.
 
-Playing strength is about 3690 on the CCRL Blitz scale by our own matches against Stockfish 15
+Playing strength is about 3690 on the CCRL Blitz scale by my own matches against Stockfish 15
 and Berserk 13 (December 2026, one thread, give or take 13); it has no official rating yet.
 
 ## Download
 
-Ready-made programs are on the releases page. They need a 64-bit processor with AVX2 (Intel
-since about 2013, AMD since about 2015) and nothing else installed; the network is inside.
+Ready-made programs are on the releases page. They need a 64-bit processor with AVX2 and nothing else installed; the network is inside.
 
 | File ends in | For |
 | --- | --- |
