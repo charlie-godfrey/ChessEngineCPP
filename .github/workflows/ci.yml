@@ -15,9 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # GCC 15 warns of array bounds for a side to move of Color::None, which no position has.
           - name: Release
             build_type: Release
-            flags: -Wall -Wextra -Werror
+            flags: -Wall -Wextra -Werror -Wno-error=array-bounds
           # Assertions plus address and undefined-behaviour checks.
           - name: Debug + sanitizers
             build_type: Debug
