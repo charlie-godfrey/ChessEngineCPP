@@ -20,7 +20,8 @@ struct TimeBudget {
 inline TimeBudget allocateTime(int time_left, int increment, int moves_to_go, int overhead,
                                int move_number) {
   const double left = std::max(1, time_left - overhead);
-  const int horizon = moves_to_go > 0 ? std::min(moves_to_go, 50) : 50;
+  const bool rest_of_game = moves_to_go <= 0;
+  const int horizon = rest_of_game ? 50 : std::min(moves_to_go, 50);
   // Every later move also brings an increment and loses some time to the GUI,
   // though usually less than the overhead allows for. Counting only part of it
   // keeps some of the clock in reserve in a long game.
@@ -29,9 +30,9 @@ inline TimeBudget allocateTime(int time_left, int increment, int moves_to_go, in
   // The share grows as the game goes on, since fewer moves remain and time left over at
   // the end is worth nothing. With this limit the clock still holds two increments after
   // move 110 at 2min+1s if every move takes 1.15 times its soft limit.
-  const double share = moves_to_go > 0
-                           ? 0.75 / horizon
-                           : std::min(0.0235 + 0.0004 * move_number, 0.030);
+  const double share = rest_of_game
+                           ? std::min(0.0235 + 0.0004 * move_number, 0.030)
+                           : 0.75 / horizon;
   const double soft = std::min(pool * share, left * (moves_to_go == 1 ? 0.7 : 0.35));
   const double hard = std::min(soft * 5.0, left * 0.7);
   return {std::max(1, static_cast<int>(soft)), std::max(1, static_cast<int>(hard))};

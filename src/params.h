@@ -112,10 +112,6 @@ struct SearchParams {
   int corr_fail_low = 1;   // Learn from a node that failed low even if its best move is a capture.
 
   int delta_margin = 476;
-  int quiescence_max_depth = 14;
-  int q_check_extension = 1;
-  int q_extension_margin = 2;
-  int q_promo_extension = 1;
 };
 
 struct SearchParamInfo {

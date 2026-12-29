@@ -66,6 +66,46 @@ void test_fullmove_number_counts_full_moves() {
   }
 }
 
+void test_en_passant_square_only_when_it_can_be_taken() {
+  aurora::Position position;
+  const auto play = [&](const char* text) {
+    aurora::MoveList moves;
+    aurora::generateLegalMoves(position, moves);
+    for (std::size_t m = 0; m < moves.size(); ++m) {
+      if (aurora::toUci(moves[m]) != text) continue;
+      position.apply_move(moves[m]);
+      CHECK(position.verify());
+      return;
+    }
+    CHECK(false);
+  };
+  // Nothing can take on e3, so the position is the same when it comes back.
+  position.set_startpos();
+  play("e2e4");
+  CHECK(position.ep_square() == aurora::Square::None);
+  const aurora::ZobristKey key = position.key();
+  for (const char* move : {"g8f6", "g1f3", "f6g8", "f3g1"}) play(move);
+  CHECK(position.key() == key);
+  aurora::Position from_fen;
+  CHECK(from_fen.setFromFEN("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"));
+  CHECK(from_fen.key() == key);
+
+  // A pawn on d4 can.
+  CHECK(position.setFromFEN("4k3/8/8/8/3p4/8/4P3/4K3 w - - 0 1"));
+  play("e2e4");
+  CHECK(position.ep_square() == aurora::Square::E3);
+  CHECK(from_fen.setFromFEN(position.toFEN()));
+  CHECK(from_fen.key() == position.key());
+  // Not across the edge of the board.
+  CHECK(position.setFromFEN("4k3/8/8/8/7p/8/P7/4K3 w - - 0 1"));
+  play("a2a4");
+  CHECK(position.ep_square() == aurora::Square::None);
+  // Nor if it is pinned: with both pawns gone the rook would attack the king.
+  CHECK(position.setFromFEN("8/8/8/8/k2p3R/8/4P3/4K3 w - - 0 1"));
+  play("e2e4");
+  CHECK(position.ep_square() == aurora::Square::None);
+}
+
 void test_null_move_round_trip() {
   aurora::Position position;
   CHECK(position.setFromFEN("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3"));
@@ -103,6 +143,7 @@ int main() {
   test_invalid_fens_leave_position_untouched();
   test_unsupported_rights_are_dropped();
   test_fullmove_number_counts_full_moves();
+  test_en_passant_square_only_when_it_can_be_taken();
   test_null_move_round_trip();
   test_insufficient_material();
 
@@ -126,10 +167,14 @@ int main() {
 
   {
     aurora::Position position;
-    const char* fen = "rnbqkbnr/pp1ppppp/8/2p5/3P4/8/PPP1PPPP/RNBQKBNR b KQkq d3 0 2";
+    const char* fen = "rnbqkbnr/pp1ppppp/8/8/2pP4/8/PPP1PPPP/RNBQKBNR b KQkq d3 0 2";
     CHECK(position.setFromFEN(fen));
     CHECK(position.verify());
     CHECK(position.toFEN() == fen);
+    // Black's pawn on c5 cannot take on d3, so the square is left out.
+    CHECK(position.setFromFEN("rnbqkbnr/pp1ppppp/8/2p5/3P4/8/PPP1PPPP/RNBQKBNR b KQkq d3 0 2"));
+    CHECK(position.verify());
+    CHECK(position.toFEN() == "rnbqkbnr/pp1ppppp/8/2p5/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 2");
   }
 
   return 0;

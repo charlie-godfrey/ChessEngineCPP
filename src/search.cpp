@@ -143,6 +143,7 @@ void Search::startNewSearch() {
     }
   }
   nodes_searched_ = 0;
+  next_clock_check_ = 1024;
   aborted_ = false;
   stack_ = {};
   root_effort_ = {};
@@ -413,14 +414,20 @@ int Search::elapsedMs() const {
                               Clock::now().time_since_epoch() - start).count());
 }
 
+// Looks at the clock about every 1024 nodes.
+bool Search::outOfTime(std::uint64_t nodes) {
+  if (hard_time_ms_ <= 0 || nodes < next_clock_check_) return false;
+  next_clock_check_ = nodes + 1024;
+  return !pondering_ && elapsedMs() >= hard_time_ms_;
+}
+
 // Called once at every node, including quiescence nodes.
 bool Search::shouldAbort() {
   const std::uint64_t nodes = countNode();
   if (aborted_) return true;
   if (stop_requested_.load(std::memory_order_relaxed) ||
       (max_nodes_ > 0 && nodes >= max_nodes_) ||
-      (hard_time_ms_ > 0 && (nodes & 1023) == 0 && !pondering_ &&
-       elapsedMs() >= hard_time_ms_)) {
+      outOfTime(nodes)) {
     aborted_ = true;
   }
   return aborted_;
@@ -555,15 +562,21 @@ Bitboard Search::allAttackers(const Position& position, int sq, Bitboard occ) co
 }
 
 int Search::see(const Position& position, Square from, Square to, bool quiet_too) const {
-  const Piece target = position.piece_on(to);
-  if (target == Piece::None && !quiet_too) return 0;
   const Piece attacker = position.piece_on(from);
   if (attacker == Piece::None) return 0;
+  Piece target = position.piece_on(to);
+  Bitboard occ = position.occ_all();
+  // A pawn that changes file without a piece to take there takes en passant.
+  if (target == Piece::None && piece_type_of(attacker) == PieceType::Pawn &&
+      file_of(from) != file_of(to)) {
+    target = make_piece(opposite(color_of(attacker)), PieceType::Pawn);
+    occ ^= square_bb(ep_captured_square(color_of(attacker), to));
+  }
+  if (target == Piece::None && !quiet_too) return 0;
 
   const int sq = square_index(to);
   int gain[32];
   int d = 0;
-  Bitboard occ = position.occ_all();
   Bitboard from_bb = square_bb(from);
   Color stm = color_of(attacker);
 
@@ -615,7 +628,7 @@ namespace {
 int tt_score_q(const TTEntry& entry, int ply) { return score_from_tt(entry.score, ply); }
 }  // namespace
 
-int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int ply) {
+int Search::quiescence(Position& position, int alpha, int beta, int ply) {
   if (shouldAbort()) {
     return 0;
   }
@@ -693,9 +706,14 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
     for (std::size_t i = 0; i < tactical.size(); ++i) {
       const Move move = tactical[i];
       const bool promotes = promotion_piece(move) != PieceType::None;
-      if (!promotes && stand_pat + piece_value(piece_type_of(captured_piece(move))) +
-                               params_.delta_margin < alpha) {
-        continue;
+      if (!promotes) {
+        const int most = stand_pat + piece_value(piece_type_of(captured_piece(move))) +
+                         params_.delta_margin;
+        if (most < alpha) {
+          // The score is stored as the most this position can be worth, so count this.
+          best_score = std::max(best_score, most);
+          continue;
+        }
       }
       const int see_score = see(position, from_square(move), to_square(move));
       if (!promotes && see_score < -params_.q_see_margin) {
@@ -707,7 +725,6 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
 
   CheckSquares checks;
   constexpr int kNoLimit = 8;  // The move limit's value for "off".
-  const bool may_extend = qdepth < params_.quiescence_max_depth - params_.q_extension_margin;
   for (int i = 0; i < count; ++i) {
     pick_best(moves, count, i);
     const Move move = moves[i].move;
@@ -726,19 +743,10 @@ int Search::quiescence(Position& position, int alpha, int beta, int qdepth, int 
       }
     }
 
-    int next_qdepth = qdepth + 1;
-    if (may_extend) {
-      if (in_check) {
-        next_qdepth += params_.q_check_extension;
-      } else if (promotion_piece(move) != PieceType::None) {
-        next_qdepth += params_.q_promo_extension;
-      }
-    }
-
     Undo undo;
     stack_[ply].move = move;
     makeMove(position, move, undo);
-    const int score = -quiescence(position, -beta, -alpha, next_qdepth, ply + 1);
+    const int score = -quiescence(position, -beta, -alpha, ply + 1);
     unmakeMove(position, move, undo);
     if (aborted_) {
       return 0;
@@ -816,8 +824,8 @@ class Search::MovePicker {
             moves_[losing_++] = {move, see_score};
             continue;
           }
-          // For en passant see() does not look at the exchange here.
-          see_known_ = position_.piece_on(to_square(move)) != Piece::None;
+          // For a promotion without a capture see() does not look at the exchange here.
+          see_known_ = is_capture(move);
           see_score_ = see_score;
           return move;
         }
@@ -966,8 +974,19 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     countNode();
     return drawScore(position);
   }
+  // Mate on the hundredth ply still counts, so this has to look at the moves. It comes
+  // before the quiescence search, which does not look at the clock.
+  if (!root && position.halfmove_clock() >= 100) {
+    countNode();
+    if (position.inCheck(us)) {
+      MoveList evasions;
+      generateLegalMoves(position, evasions);
+      if (evasions.empty()) return -kScoreMate + ply;
+    }
+    return drawScore(position);
+  }
   if (depth <= 0 || ply >= kMaxDepth) {
-    return quiescence(position, alpha, beta, 0, ply);
+    return quiescence(position, alpha, beta, ply);
   }
   if (shouldAbort()) {
     return 0;
@@ -998,6 +1017,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   const bool tt_hit = tt_->probe(key, tt_entry);
   const int tt_score = tt_hit ? score_from_tt(tt_entry.score, ply) : 0;
   Move hash_move = tt_hit ? tt_entry.bestMove : kNullMove;
+  if (root && root_first_ != kNullMove) hash_move = root_first_;
   if (excluded == kNullMove) stack_[ply].tt_pv = pv_node || (tt_hit && tt_entry.pv);
   const bool tt_pv = stack_[ply].tt_pv;
 
@@ -1015,16 +1035,6 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   if (hash_move == kNullMove && excluded == kNullMove && depth >= 4) {
     --depth;
     --new_depth;
-  }
-
-  // Mate on the hundredth ply still counts, so this has to look at the moves.
-  if (!root && position.halfmove_clock() >= 100) {
-    if (in_check) {
-      MoveList evasions;
-      generateLegalMoves(position, evasions);
-      if (evasions.empty()) return -kScoreMate + ply;
-    }
-    return drawScore(position);
   }
 
   // The hash table keeps the raw evaluation; the correction is applied fresh.
@@ -1092,7 +1102,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   // Razoring: far below alpha near the leaves, see whether captures can help.
   if (may_shortcut && depth <= 3) {
     if (eval + params_.razor_margin * depth < alpha) {
-      const int score = quiescence(position, alpha, beta, 0, ply);
+      const int score = quiescence(position, alpha, beta, ply);
       if (aborted_) {
         return 0;
       }
@@ -1115,6 +1125,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     Undo undo;
     key_history_.push_back(key);
     stack_[ply].move = kNullMove;
+    stack_[ply + 1].double_extensions = stack_[ply].double_extensions;
     doNullMove(position, undo);
     const int score =
         -negamax(position, null_depth, -beta, -beta + 1, ply + 1, false, !cut_node);
@@ -1154,9 +1165,10 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       }
       Undo undo;
       stack_[ply].move = move;
+      stack_[ply + 1].double_extensions = stack_[ply].double_extensions;
       makeMove(position, move, undo);
       // Cheap test first, then the real one.
-      int score = -quiescence(position, -probcut_beta, -probcut_beta + 1, 0, ply + 1);
+      int score = -quiescence(position, -probcut_beta, -probcut_beta + 1, ply + 1);
       if (!aborted_ && score >= probcut_beta) {
         score = -negamax(position, depth - 1 - kProbcutReduction, -probcut_beta,
                          -probcut_beta + 1, ply + 1, true, !cut_node);
@@ -1228,6 +1240,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
     const bool have_safe_move = best_score > -kMateThreshold;
 
     bool prune = false;
+    int most = -kScoreInfinity;  // What a move skipped for a hopeless evaluation may be worth.
     if (may_reduce && !is_capture(move) && (!pv_node || (params_.pv_prune && !root)) &&
         have_safe_move) {
       int move_limit = params_.lmp_base + params_.lmp_depth_sq_coeff * depth * depth;
@@ -1236,8 +1249,9 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       move_limit += history * params_.lmp_history / 65536;
       const int futility_margin = params_.futility_margin_per_depth * std::max(1, new_depth) +
                                   history * params_.futility_history / 8192;
-      prune = move_number > move_limit ||
-              (new_depth <= 3 && static_eval + futility_margin < alpha) ||
+      const bool hopeless = new_depth <= 3 && static_eval + futility_margin < alpha;
+      if (hopeless && !isMateScore(alpha)) most = static_eval + futility_margin;
+      prune = move_number > move_limit || hopeless ||
               // History pruning: quiet moves that have kept failing.
               (depth <= params_.hist_prune_depth &&
                history < -params_.hist_prune_margin * depth);
@@ -1284,6 +1298,7 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       reduction = std::clamp((fine_reduction - 1024) / 1024, 0, std::max(0, new_depth - 1));
     }
     if (prune) {
+      best_score = std::max(best_score, most);
       continue;
     }
 
@@ -1398,7 +1413,8 @@ Move Search::start(Position& position, int maxDepth, std::uint64_t maxNodes, int
 }
 
 Move Search::start(Position& position, const SearchLimits& limits) {
-  clock_start_ = Clock::now().time_since_epoch().count();
+  if (!clock_started_) clock_start_ = Clock::now().time_since_epoch().count();
+  clock_started_ = false;
   tt_->newSearch();
   if (limits.mate_in > 0) {
     tt_->clear();  // Results of earlier, selective searches could hide the mate.
@@ -1483,6 +1499,7 @@ Move Search::iterate(Position& position, const SearchLimits& limits, int first_d
   for (int depth = first_depth; depth <= std::min(limits.max_depth, kMaxDepth); ++depth) {
     root_depth_ = depth;
     root_raised_ = kNullMove;
+    root_first_ = last_root_move_;
     const int lean = depth == first_depth
                          ? 0
                          : params_.optimism * prev_score / (std::abs(prev_score) + 70);
@@ -1505,6 +1522,7 @@ Move Search::iterate(Position& position, const SearchLimits& limits, int first_d
           root_raised_ = kNullMove;
         } else {
           beta = std::min(beta + delta, kScoreInfinity);
+          root_first_ = root_best_move_;
         }
         delta *= 2;
         if (delta > 1000) {

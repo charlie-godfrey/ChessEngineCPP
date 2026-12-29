@@ -265,10 +265,6 @@ void generate_piece_moves(const Position& position, MoveList& moves, const Legal
   generate(PieceType::Queen, [occ](int sq) { return magic::queenAttacks(sq, occ); });
 }
 
-constexpr Square ep_captured_square(Color us, Square ep) {
-  return static_cast<Square>(square_index(ep) + (us == Color::White ? -8 : 8));
-}
-
 // Calls `fn(move)` for each pseudo-legal en passant capture.
 template <typename Fn>
 void for_each_en_passant(const Position& position, Color us, Fn&& fn) {

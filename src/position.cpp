@@ -266,7 +266,7 @@ bool Position::parseFEN(std::string_view fen) {
   keep_right(4, Square::E8, Square::H8, Color::Black);
   keep_right(8, Square::E8, Square::A8, Color::Black);
 
-  // Drop the en passant square unless a pawn really could have just passed it.
+  // Drop the en passant square unless a pawn could have just passed it and can be taken.
   if (ep_square_ != Square::None) {
     const bool white_to_move = side_to_move_ == Color::White;
     const int forward = white_to_move ? 8 : -8;
@@ -276,13 +276,30 @@ bool Position::parseFEN(std::string_view fen) {
     if (!right_rank || piece_on(ep_square_) != Piece::None ||
         piece_on(static_cast<Square>(ep + forward)) != Piece::None ||
         piece_on(static_cast<Square>(ep - forward)) !=
-            make_piece(opposite(side_to_move_), PieceType::Pawn)) {
+            make_piece(opposite(side_to_move_), PieceType::Pawn) ||
+        !canTakeEnPassant(side_to_move_, ep_square_)) {
       ep_square_ = Square::None;
     }
   }
 
   key_ = compute_key();
   return true;
+}
+
+bool Position::canTakeEnPassant(Color us, Square to) const {
+  const Color them = opposite(us);
+  const Bitboard captured = square_bb(ep_captured_square(us, to));
+  const Bitboard king = pieces(us, PieceType::King);
+  // The squares a pawn of ours can take from are those a pawn of theirs on `to` attacks.
+  Bitboard takers = attacks::PawnAtt[static_cast<int>(them)][square_index(to)] &
+                    pieces(us, PieceType::Pawn);
+  for (; takers; takers &= takers - 1) {
+    const Bitboard taker = takers & (~takers + 1);
+    // Two pawns leave a line at once, so test the resulting board.
+    const Bitboard occ = (occ_all() & ~taker & ~captured) | square_bb(to);
+    if (!king || !(attackersTo(static_cast<Square>(lsb_index(king)), them, occ) & ~captured)) return true;
+  }
+  return false;
 }
 
 std::string Position::toFEN() const {

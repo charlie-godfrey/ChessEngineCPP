@@ -67,8 +67,9 @@ class TranspositionTable {
   // harmless for the move: the search only plays a hash move it finds in the legal
   // move list.
   //
-  // Several threads read and write slots without locks. The key is stored combined
-  // with the data, so a slot that is half one entry and half another matches neither.
+  // Several threads read and write slots without locks. The key is stored combined with
+  // 16 bits mixed from the rest, so a slot that is half one entry and half another matches
+  // neither, except by chance. The evaluation shares a word with the key and is never torn.
   struct Slot {
     std::atomic<std::uint32_t> check{0};  // key check and evaluation, 16 bits each
     std::atomic<std::uint32_t> move{kNullMove};

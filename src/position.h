@@ -14,6 +14,11 @@ namespace aurora {
 
 struct Undo;
 
+// Where the pawn stands that `us` takes en passant by moving to `ep`.
+constexpr Square ep_captured_square(Color us, Square ep) {
+  return static_cast<Square>(square_index(ep) + (us == Color::White ? -8 : 8));
+}
+
 class Position {
  public:
   Position();
@@ -65,7 +70,10 @@ class Position {
 
   Color side_to_move() const { return side_to_move_; }
   std::uint8_t castling_rights() const { return castling_rights_; }
+  // Only set when a pawn can really be taken en passant.
   Square ep_square() const { return ep_square_; }
+  // Whether `us` has a pawn that may legally take en passant on `to`.
+  bool canTakeEnPassant(Color us, Square to) const;
   int halfmove_clock() const { return halfmove_clock_; }
   int fullmove_number() const { return fullmove_number_; }
   // Moves played since the last null move or FEN; bounds repetition checks.

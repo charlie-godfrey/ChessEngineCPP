@@ -217,6 +217,16 @@ void test_bad_positions() {
   session.send("position fen 8/8/8/8/8/3k4/3p4/3K4 w - - 0 1");
   session.send("go depth 3");
   CHECK(bestMove(session.stopAndRead()) == "0000");
+
+  // Lines may end the Windows way, and a clock may be too large for 32 bits.
+  session.send("setoption name UseNNUE value true \r");
+  session.send("position startpos\r");
+  session.send("go wtime 3000000000 btime 3000000000\r");
+  sleepMs(300);
+  const std::string running = session.buffer.take();
+  CHECK(contains(running, "NNUE enabled"));
+  CHECK(!contains(running, "bestmove"));
+  CHECK(contains(session.stopAndRead(), "bestmove"));
   std::cout << "[OK] Bad positions and moves are contained\n";
 }
 

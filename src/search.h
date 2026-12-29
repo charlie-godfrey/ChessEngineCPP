@@ -91,9 +91,16 @@ class Search {
   // These three may be called from another thread. start() never clears a stop
   // request itself, so one that arrives before the search thread gets going is
   // not lost; call prepare() before launching the thread instead.
+  // The time limits count from `since`, such as when the command arrived: on a busy
+  // computer the thread may start much later.
   void prepare(bool ponder) {
     stop_requested_ = false;
     pondering_ = ponder;
+  }
+  void prepare(bool ponder, std::chrono::steady_clock::time_point since) {
+    prepare(ponder);
+    clock_start_ = since.time_since_epoch().count();
+    clock_started_ = true;
   }
   void stop() { stop_requested_ = true; }
   // The pondered move was played: the time limits start counting now.
@@ -174,6 +181,9 @@ class Search {
   std::vector<ZobristKey> key_history_;
   // Nodes spent below each root move this search, by [from * 64 + to].
   std::array<std::uint64_t, 4096> root_effort_{};
+  // The root move to search first: the best so far. The hash table's may be one that only
+  // failed low by the least.
+  Move root_first_ = kNullMove;
   // The last root move to raise alpha, so an unfinished iteration is not wasted.
   Move root_raised_ = kNullMove;
 
@@ -206,17 +216,20 @@ class Search {
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> pondering_{false};
   std::atomic<Clock::rep> clock_start_{0};
+  bool clock_started_ = false;  // By prepare(), so start() must leave it alone.
+  std::uint64_t next_clock_check_ = 0;  // The node count at which to look at the clock.
 
   class MovePicker;
 
   int negamax(Position& position, int depth, int alpha, int beta, int ply,
               bool allow_null, bool cut_node);
-  int quiescence(Position& position, int alpha, int beta, int qdepth, int ply);
+  int quiescence(Position& position, int alpha, int beta, int ply);
 
   void makeMove(Position& position, Move move, Undo& undo);
   void unmakeMove(Position& position, Move move, const Undo& undo);
 
   bool shouldAbort();
+  bool outOfTime(std::uint64_t nodes);
   int drawScore(const Position& position) const {
     return kScoreDraw + draw_score_[static_cast<int>(position.side_to_move())];
   }

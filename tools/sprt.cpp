@@ -20,6 +20,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -35,6 +36,7 @@ namespace {
 struct Options {
   std::string a, b, book;
   int games = 8000, threads = 4, base_ms = 2000, inc_ms = 20, hash = 16;
+  int report = 50;  // Pairs between progress lines.
   int moves_per_period = 0;  // 0: the base time is for the whole game.
   unsigned seed = 1;
   double elo0 = 0.0, elo1 = 10.0;  // The two strengths to tell apart.
@@ -99,6 +101,8 @@ class Engine {
     return false;
   }
 
+  bool alive() const { return alive_; }
+
   int score = 0;  // The last one reported, for the engine's own side.
   int index = 0;  // 0 for the new engine, 1 for the old.
 
@@ -146,6 +150,10 @@ struct ClockUse {
   }
 } clock_use;
 
+const std::string kNotStarted = "engine failed to start";
+const char* const kCrashed = " crashed";
+const char* const kStuck = " stopped answering";
+
 // White's result: 1, 0 or -1.
 int playGame(Engine& white, Engine& black, const std::string& opening, const Options& options,
              std::string& reason) {
@@ -154,7 +162,7 @@ int playGame(Engine& white, Engine& black, const std::string& opening, const Opt
     engine->send("ucinewgame");
     engine->send("isready");
     if (!engine->waitFor("readyok", line, 20000)) {
-      reason = "engine failed to start";
+      reason = kNotStarted;
       return engine == &white ? -1 : 1;
     }
   }
@@ -206,13 +214,14 @@ int playGame(Engine& white, Engine& black, const std::string& opening, const Opt
                                                       ply / 2 % options.moves_per_period)
                      : ""));
     const auto start = Clock::now();
-    const bool answered = engine.waitFor("bestmove", line, left + 2000);
+    // Long enough that an engine held up by a busy computer is late, not counted as stuck.
+    const bool answered = engine.waitFor("bestmove", line, left + 10000);
     const double spent = millisSince(start);
     left -= spent;
     if (answered) clock_use.add(engine.index, ply / 2, spent, left);
     if (!answered || left < 0) {
       reason = std::string(engine.index == 0 ? "new" : "old") +
-               (answered ? " lost on time" : " crashed or hung");
+               (answered ? " lost on time" : engine.alive() ? kStuck : kCrashed);
       return lost;
     }
     left += options.inc_ms;
@@ -279,6 +288,7 @@ bool parse(int argc, char** argv, Options& o) {
     else if (name == "--inc") o.inc_ms = std::atoi(value.c_str());
     else if (name == "--moves") o.moves_per_period = std::atoi(value.c_str());
     else if (name == "--hash") o.hash = std::atoi(value.c_str());
+    else if (name == "--report") o.report = std::max(1, std::atoi(value.c_str()));
     else if (name == "--seed") o.seed = static_cast<unsigned>(std::atoi(value.c_str()));
     else if (name == "--elo0") o.elo0 = std::atof(value.c_str());
     else if (name == "--elo1") o.elo1 = std::atof(value.c_str());
@@ -295,7 +305,8 @@ int main(int argc, char** argv) {
   Options options;
   if (!parse(argc, argv, options)) {
     std::cerr << "Usage: sprt --a new --b old --book openings.uci [--games 8000] [--threads 4]\n"
-                 "            [--base 2000] [--inc 20] [--moves 0] [--hash 16] [--elo0 0] [--elo1 10] [--seed 1]\n";
+                 "            [--base 2000] [--inc 20] [--moves 0] [--hash 16] [--elo0 0] [--elo1 10] [--seed 1]\n"
+                 "            [--report 50]\n";
     return 2;
   }
   std::vector<std::string> book;
@@ -313,7 +324,7 @@ int main(int argc, char** argv) {
   Tally tally;
   std::map<std::string, int> reasons;
   std::size_t next = 0;
-  bool stop = false;
+  bool stop = false, failed = false;
   const auto report = [&] {
     const double error = 1.96 * std::sqrt(tally.variance() / tally.count());
     std::cout << std::fixed << std::setprecision(1) << 2 * tally.count() << " games: elo "
@@ -321,6 +332,14 @@ int main(int argc, char** argv) {
               << toElo(tally.mean() + error) << "]  llr " << std::setprecision(2)
               << tally.ratio(options.elo0, options.elo1) << " of +-" << options.bound << "  pairs";
     for (int n : tally.pairs) std::cout << " " << n;
+    std::cout << "  lost on time " << reasons["new lost on time"] << " new, "
+              << reasons["old lost on time"] << " old";
+    for (const char* name : {"new", "old"}) {
+      for (const char* fault : {kCrashed, kStuck}) {
+        const auto found = reasons.find(std::string(name) + fault);
+        if (found != reasons.end()) std::cout << "  " << found->first << " " << found->second;
+      }
+    }
     std::cout << std::endl;
   };
   const auto work = [&] {
@@ -331,22 +350,51 @@ int main(int argc, char** argv) {
         if (stop || next >= static_cast<std::size_t>(options.games / 2)) return;
         opening = book[next++ % book.size()];
       }
-      Engine a(options.a), b(options.b);
-      b.index = 1;
-      if (!ready(a, options.hash) || !ready(b, options.hash)) {
-        std::cerr << "An engine did not start\n";
-        std::exit(2);
+      // An overloaded computer can fail to start an engine: wait and try that game again.
+      // A game that did start always counts, also when an engine crashes in it.
+      std::unique_ptr<Engine> a, b;
+      std::string reason[2];
+      int points = 2;
+      for (int game = 0; game < 2; ++game) {
+        for (int attempt = 1;; ++attempt) {
+          if (!a) {
+            a = std::make_unique<Engine>(options.a);
+            b = std::make_unique<Engine>(options.b);
+            b->index = 1;
+          }
+          reason[game] = kNotStarted;
+          int result = 0;
+          if (ready(*a, options.hash) && ready(*b, options.hash)) {
+            result = game == 0 ? playGame(*a, *b, opening, options, reason[game])
+                               : -playGame(*b, *a, opening, options, reason[game]);
+          }
+          const bool started = reason[game] != kNotStarted;
+          const bool broken = reason[game].find(kCrashed) != std::string::npos ||
+                              reason[game].find(kStuck) != std::string::npos;
+          if (!started || broken) {
+            a.reset();
+            b.reset();
+          }
+          if (started) {
+            points += result;
+            break;
+          }
+          {
+            std::lock_guard<std::mutex> lock(mutex);
+            std::cerr << "An engine did not start (attempt " << attempt << ")" << std::endl;
+            if (attempt == 5) failed = stop = true;
+            if (stop) return;
+          }
+          std::this_thread::sleep_for(std::chrono::seconds(5));
+        }
       }
-      std::string first, second;
-      const int points = 2 + playGame(a, b, opening, options, first) -
-                         playGame(b, a, opening, options, second);
       std::lock_guard<std::mutex> lock(mutex);
       // Pairs still being played when the test ends are left out.
       if (stop) return;
       ++tally.pairs[points];
-      ++reasons[first];
-      ++reasons[second];
-      if (tally.count() % 50 == 0) report();
+      ++reasons[reason[0]];
+      ++reasons[reason[1]];
+      if (tally.count() % options.report == 0) report();
       stop = std::abs(tally.ratio(options.elo0, options.elo1)) >= options.bound;
     }
   };
@@ -354,6 +402,7 @@ int main(int argc, char** argv) {
   for (int i = 0; i < options.threads; ++i) workers.emplace_back(work);
   for (std::thread& worker : workers) worker.join();
 
+  if (tally.count() == 0) return 2;
   report();
   for (const auto& [reason, count] : reasons) std::cout << "  " << reason << ": " << count << "\n";
   std::cout << "clock use, ms per move (ms left) for moves 1-10, 11-20, ...\n" << std::setprecision(0);
@@ -368,5 +417,5 @@ int main(int argc, char** argv) {
   const double ratio = tally.ratio(options.elo0, options.elo1);
   std::cout << (ratio >= options.bound ? "PASS" : ratio <= -options.bound ? "FAIL" : "UNDECIDED")
             << std::endl;
-  return 0;
+  return failed ? 2 : 0;
 }

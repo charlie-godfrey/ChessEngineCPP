@@ -32,6 +32,8 @@ class Uci {
   void handleDebug(std::istringstream& iss);
   void handlePrint();
 
+  void warnWithoutNetwork();
+
   // Writes one whole line. Both threads must go through this.
   void send(const std::string& line);
   void releaseBestMove();

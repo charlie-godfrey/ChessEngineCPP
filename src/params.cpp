@@ -156,10 +156,6 @@ const std::vector<SearchParamInfo>& searchParamList() {
     {"pv_prune", &P::pv_prune, 0, 1, 1},
     {"corr_fail_low", &P::corr_fail_low, 0, 1, 1},
     {"delta_margin", &P::delta_margin, 20, 900, 25},
-    {"quiescence_max_depth", &P::quiescence_max_depth, 4, 32, 0},
-    {"q_check_extension", &P::q_check_extension, 0, 1, 0},
-    {"q_extension_margin", &P::q_extension_margin, 0, 8, 0},
-    {"q_promo_extension", &P::q_promo_extension, 0, 1, 0},
   };
   return list;
 }

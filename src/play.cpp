@@ -19,6 +19,10 @@ PlayMode::PlayMode() : position_(), search_() {
   game_keys_.push_back(position_.key());
   nnue::loadDefault();
   nnue::setEnabled(true);
+  if (!nnue::enabled()) {
+    std::cout << "WARNING: the built-in network does not fit this build, so play is much weaker.\n"
+                 "Delete CMakeCache.txt in the build folder and build again.\n";
+  }
 }
 
 void PlayMode::printBoard() const {
@@ -144,7 +148,7 @@ bool PlayMode::handleUserMove(const std::string& move_str) {
     }
     if (arg == "on" || arg == "off") {
       nnue::setEnabled(arg == "on");
-      std::cout << "NNUE " << (arg == "on" ? "enabled" : "disabled") << "\n";
+      std::cout << "NNUE " << (nnue::enabled() ? "enabled" : arg == "on" ? "has no network" : "disabled") << "\n";
     } else if (nnue::load(arg)) {
       nnue::setEnabled(true);
       std::cout << "NNUE enabled: " << arg << "\n";

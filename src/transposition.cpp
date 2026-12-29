@@ -12,6 +12,11 @@ constexpr std::uint16_t key_check(ZobristKey key) {
   return static_cast<std::uint16_t>(key >> 48);
 }
 
+// 16 bits that depend on all of the other two words of a slot.
+constexpr std::uint32_t mixed(std::uint32_t move, std::uint32_t data) {
+  return (move * 0x9e3779b1u + data * 0x85ebca6bu) >> 16;
+}
+
 }  // namespace
 
 TranspositionTable::TranspositionTable() {
@@ -40,7 +45,7 @@ TranspositionTable::Contents TranspositionTable::read(const Slot& slot) {
   const std::uint32_t check = slot.check.load(std::memory_order_relaxed);
   const std::uint32_t move = slot.move.load(std::memory_order_relaxed);
   const std::uint32_t data = slot.data.load(std::memory_order_relaxed);
-  const std::uint32_t first = check ^ move ^ data;
+  const std::uint32_t first = check ^ mixed(move, data);
   return {static_cast<std::uint16_t>(first & 0xffff),
           static_cast<std::int16_t>(first >> 16),
           move,
@@ -59,7 +64,7 @@ void TranspositionTable::write(Slot& slot, const Contents& contents) {
                              static_cast<std::uint32_t>(contents.pv) << 31;
   const std::uint32_t first =
       contents.key_check | static_cast<std::uint32_t>(static_cast<std::uint16_t>(contents.eval)) << 16;
-  slot.check.store(first ^ contents.best_move ^ data, std::memory_order_relaxed);
+  slot.check.store(first ^ mixed(contents.best_move, data), std::memory_order_relaxed);
   slot.move.store(contents.best_move, std::memory_order_relaxed);
   slot.data.store(data, std::memory_order_relaxed);
 }

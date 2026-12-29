@@ -528,6 +528,22 @@ void test_stopped_search_leaves_clean_state() {
   std::cout << "[OK] Stopped searches leave clean state\n";
 }
 
+void test_fifty_move_limit_at_the_leaves() {
+  // Every move reaches the hundredth ply, so a queen up is still a draw.
+  aurora::Position position;
+  for (int depth : {1, 2, 3}) {
+    CHECK(position.setFromFEN("7k/8/8/8/8/8/8/KQ6 w - - 99 120"));
+    aurora::Search search;
+    search.start(position, depth);
+    CHECK(search.getScore(position) == 0);
+  }
+  // But mate on that ply counts.
+  CHECK(position.setFromFEN("6k1/5ppp/8/8/8/8/8/R3K3 w - - 99 120"));
+  aurora::Search search;
+  CHECK(aurora::toUci(search.start(position, 1)) == "a1a8");
+  std::cout << "[OK] Fifty-move limit at the leaves\n";
+}
+
 void test_time_limit() {
   aurora::Position position;
   CHECK(position.setFromFEN("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
@@ -539,6 +555,16 @@ void test_time_limit() {
   const auto elapsed = std::chrono::steady_clock::now() - start;
   CHECK(elapsed >= std::chrono::milliseconds(95));
   CHECK(elapsed < std::chrono::milliseconds(1000));
+
+  // Time spent before the search thread got to run counts too.
+  const auto late = std::chrono::steady_clock::now();
+  search.prepare(false, late - std::chrono::milliseconds(80));
+  search.start(position, limits);
+  CHECK(std::chrono::steady_clock::now() - late < std::chrono::milliseconds(80));
+  // But only for that search.
+  const auto next = std::chrono::steady_clock::now();
+  search.start(position, limits);
+  CHECK(std::chrono::steady_clock::now() - next >= std::chrono::milliseconds(95));
   std::cout << "[OK] Hard time limit\n";
 }
 
@@ -560,6 +586,10 @@ void test_time_budget() {
   // Nor may the last move before a time control, or a clock already overrun.
   CHECK(aurora::allocateTime(5000, 0, 1, 10, 40).hard_ms < 5000);
   CHECK(aurora::allocateTime(-50, 0, 0, 10, 40).hard_ms == 1);
+  // Some programs send a negative number of moves to go for "none".
+  const auto none = aurora::allocateTime(5000, 100, 0, 10, 40);
+  const auto negative = aurora::allocateTime(5000, 100, -1, 10, 40);
+  CHECK(negative.soft_ms == none.soft_ms && negative.hard_ms == none.hard_ms);
 
   // A settled move gets less time than one that keeps changing or is getting worse.
   aurora::MoveDifficulty settled(false, 0), changing(false, 0), falling(false, 0);
@@ -695,6 +725,7 @@ int main() {
   test_contempt();
   test_drawn_endings();
   test_stopped_search_leaves_clean_state();
+  test_fifty_move_limit_at_the_leaves();
   test_time_limit();
   test_time_budget();
   test_forced_move_is_quick();

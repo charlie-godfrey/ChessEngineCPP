@@ -9,6 +9,7 @@
 #include "time_manager.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <iostream>
 #include <sstream>
@@ -65,6 +66,13 @@ Uci::Uci(std::istream& in, std::ostream& out) : in_(in), out_(out) {
   nnue::setEnabled(true);
 }
 
+// Without it the engine still plays, but far worse, so it must not go unnoticed.
+void Uci::warnWithoutNetwork() {
+  if (nnue::isLoaded()) return;
+  send("info string WARNING: the built-in network does not fit this build, so NNUE is off and "
+       "play is much weaker. Delete CMakeCache.txt in the build folder and build again.");
+}
+
 Uci::~Uci() {
   waitForSearch();
 }
@@ -104,7 +112,8 @@ void Uci::run() {
 }
 
 bool Uci::handleCommand(const std::string& line) {
-  std::istringstream iss(line);
+  // Without the end of a Windows line, or spaces that would become part of an option's value.
+  std::istringstream iss(line.substr(0, line.find_last_not_of(" \t\r\n") + 1));
   std::string command;
   if (!(iss >> command)) {
     return false;
@@ -164,6 +173,7 @@ void Uci::handleUci() {
          " max " + std::to_string(info.max));
   }
 #endif
+  warnWithoutNetwork();
   send("uciok");
 }
 
@@ -207,6 +217,7 @@ void Uci::handlePosition(std::istringstream& iss) {
 }
 
 void Uci::handleGo(std::istringstream& iss) {
+  const auto received = std::chrono::steady_clock::now();
   waitForSearch();
 
   SearchLimits limits;
@@ -220,10 +231,10 @@ void Uci::handleGo(std::istringstream& iss) {
   bool has_clock[2] = {false, false};
 
   const auto read_int = [&iss](int& value) {
-    if (!(iss >> value)) {
-      value = 0;
-      iss.clear();
-    }
+    // Too large a number becomes the largest one, and anything else that is not a number 0.
+    long long wide = 0;
+    if (!(iss >> wide)) iss.clear();
+    value = static_cast<int>(std::clamp(wide, -1'000'000'000LL, 1'000'000'000LL));
   };
 
   std::string token;
@@ -284,7 +295,7 @@ void Uci::handleGo(std::istringstream& iss) {
 
   // Before the thread exists, so a "stop" or "ponderhit" sent right after this
   // command cannot be overwritten by the search starting up.
-  search_.prepare(ponder);
+  search_.prepare(ponder, received);
   hold_best_move_ = infinite || ponder;
 
   search_thread_ = std::thread([this, position = position_, limits = std::move(limits)]() mutable {
@@ -368,7 +379,8 @@ void Uci::handleSetOption(std::istringstream& iss) {
     const bool enable = (lower == "true" || lower == "1" || lower == "yes" || lower == "on");
     nnue::setEnabled(enable);
     search_.clear();  // Scores from the other evaluation are not comparable.
-    send(std::string("info string NNUE ") + (enable ? "enabled" : "disabled"));
+    send(std::string("info string NNUE ") + (nnue::enabled() ? "enabled" : "disabled"));
+    if (enable) warnWithoutNetwork();
   } else if (name == "NNUEFile") {
     // Many GUIs send every option, including the ones left at "<empty>".
     const bool built_in = value.empty() || value == "<empty>";

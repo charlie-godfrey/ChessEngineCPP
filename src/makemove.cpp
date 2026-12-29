@@ -98,9 +98,13 @@ void doMove(Position& position, Move move, Undo& undo) {
   }
 
   if (any_flag(flags, MoveFlags::DoublePush)) {
-    position.ep_square_ =
-        static_cast<Square>(square_index(to) + (us == Color::White ? -8 : 8));
-    key ^= zobrist::ep_file[square_index(to) & 7];
+    // Only if it can be taken: otherwise the position is the same as without the square,
+    // and has to have the same key for a repetition to be seen.
+    const auto passed = static_cast<Square>(square_index(to) + (us == Color::White ? -8 : 8));
+    if (position.canTakeEnPassant(opposite(us), passed)) {
+      position.ep_square_ = passed;
+      key ^= zobrist::ep_file[square_index(to) & 7];
+    }
   }
 
   const std::uint8_t rights = position.castling_rights_ &

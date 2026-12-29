@@ -44,6 +44,23 @@ endif()
 
 find_package(Threads REQUIRED)
 
+# The engine refuses a network of another shape when it starts, and then plays without one.
+# Only a warning, as tools for networks still to be trained are built this way too.
+file(READ ${AURORA_NETWORK} AURORA_HEADER OFFSET 8 LIMIT 12 HEX)
+if(AURORA_HEADER MATCHES "^(..)......(..)(..)....(..)(..)....$")
+  math(EXPR AURORA_FILE_VERSION "0x${CMAKE_MATCH_1}")
+  math(EXPR AURORA_FILE_ZONES "0x${CMAKE_MATCH_3}${CMAKE_MATCH_2} / 768")
+  math(EXPR AURORA_FILE_WIDTH "0x${CMAKE_MATCH_5}${CMAKE_MATCH_4}")
+  if(NOT AURORA_FILE_ZONES EQUAL AURORA_NNUE_KING_ZONES OR NOT AURORA_FILE_WIDTH EQUAL AURORA_NNUE_ACC_DIM
+     OR (AURORA_FILE_VERSION GREATER 8 AND AURORA_NNUE_THREAT_DIM EQUAL 0)
+     OR (AURORA_FILE_VERSION LESS 9 AND AURORA_NNUE_THREAT_DIM GREATER 0))
+    message(WARNING "${AURORA_NETWORK} is ${AURORA_FILE_WIDTH} wide with ${AURORA_FILE_ZONES} king zones "
+            "(version ${AURORA_FILE_VERSION}), but this build is for ${AURORA_NNUE_ACC_DIM} wide, "
+            "${AURORA_NNUE_KING_ZONES} zones and ${AURORA_NNUE_THREAT_DIM} threat units. The engine will play "
+            "WITHOUT its network. Delete CMakeCache.txt, or set the AURORA_NNUE_ options to match.")
+  endif()
+endif()
+
 # The default network is compiled into the engine.
 set(AURORA_NETWORK_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/default_network.cpp)
 set(AURORA_INCBIN OFF)
