@@ -1,18 +1,25 @@
 # Writes the C++ source OUTPUT that holds the file INPUT. With INCBIN the assembler
 # reads the file itself; otherwise it becomes a byte array, five times its size as
 # text, which takes a lot of memory to compile.
+if(WINDOWS)
+  set(section ".section .rdata,\\\"dr\\\"")
+  set(leave ".text")
+else()
+  set(section ".pushsection .rodata")
+  set(leave ".popsection")
+endif()
 if(INCBIN)
   set(data "
 extern \"C\" const unsigned char aurora_default_network[];
 extern \"C\" const unsigned char aurora_default_network_end[];
-__asm__(\".pushsection .rodata\\n\"
+__asm__(\"${section}\\n\"
         \".balign 64\\n\"
         \".globl aurora_default_network\\n\"
         \".globl aurora_default_network_end\\n\"
         \"aurora_default_network:\\n\"
         \".incbin \\\"${INPUT}\\\"\\n\"
         \"aurora_default_network_end:\\n\"
-        \".popsection\\n\");
+        \"${leave}\\n\");
 ")
   set(begin "aurora_default_network")
   set(size "static_cast<std::size_t>(aurora_default_network_end - aurora_default_network)")

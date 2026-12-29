@@ -156,13 +156,14 @@ void test_go_limits() {
 }
 
 void test_low_clock() {
-  // Each move must leave time for the GUI, however little is left.
+  // Each move must leave time for the GUI, however little is left. Not timed with sleepMs, as
+  // Windows may sleep for 16 ms instead of 1.
   Session session;
   session.send("setoption name Move Overhead value 20");
   for (int left : {15, 25, 40, 100}) {
     [[maybe_unused]] const auto start = Clock::now();
     session.send("go wtime " + std::to_string(left) + " btime 1000 winc 10");
-    while (!session.buffer.has("bestmove")) sleepMs(1);
+    while (!session.buffer.has("bestmove")) std::this_thread::yield();
     // Checked builds run many times slower, so only optimised ones are timed.
 #if defined(NDEBUG) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
     CHECK(msSince(start) < left);
@@ -173,7 +174,7 @@ void test_low_clock() {
   for (int movetime : {30, 60}) {
     [[maybe_unused]] const auto start = Clock::now();
     session.send("go movetime " + std::to_string(movetime));
-    while (!session.buffer.has("bestmove")) sleepMs(1);
+    while (!session.buffer.has("bestmove")) std::this_thread::yield();
 #if defined(NDEBUG) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
     CHECK(msSince(start) < movetime);
 #endif
@@ -275,7 +276,7 @@ void test_nnue_options() {
     session.send("ucinewgame");
     session.send("position fen r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10");
     session.send("go depth 1");
-    sleepMs(100);
+    while (!session.buffer.has("bestmove")) sleepMs(1);
     const std::string text = session.stopAndRead();
     return text.substr(text.find(" score "), text.find(" nodes ") - text.find(" score "));
   };
@@ -298,7 +299,8 @@ void test_style_options() {
   const auto scoreAt = [&](const std::string& fen, const std::string& go) {
     session.send("position fen " + fen);
     session.send(go);
-    sleepMs(150);
+    if (go == "go infinite") sleepMs(150);
+    else while (!session.buffer.has("bestmove")) sleepMs(1);
     const std::string text = session.stopAndRead();
     const std::size_t at = text.rfind(" score cp ");
     CHECK(at != std::string::npos);

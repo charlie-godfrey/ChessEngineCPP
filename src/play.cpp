@@ -4,6 +4,7 @@
 #include "move.h"
 #include "movegen.h"
 #include "nnue.h"
+#include "version.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -324,7 +325,7 @@ bool PlayMode::isGameOver() const {
 }
 
 void PlayMode::run() {
-  std::cout << "=== Aurora Chess Engine - Play Mode ===\n";
+  std::cout << "=== " << kEngineName << " - Play Mode ===\n";
   std::cout << "Commands:\n";
   std::cout << "  <move>    - Enter move in UCI notation (e.g., e2e4, e7e5)\n";
   std::cout << "  depth/d   - Change engine search depth (1-30, default: 14)\n";

@@ -1,9 +1,26 @@
-# Aurora Chess Engine (C++20)
+# Singularity
 
-A UCI chess engine in C++20: magic-bitboard move generation, a principal variation
-search with the usual pruning and extensions, and an NNUE evaluation whose network
+A UCI chess engine in C++20, developed under the name Aurora, which the code still uses. It is not
+related to the other engines called Aurora or Singularity. It has magic-bitboard move
+generation, a principal variation search with the usual pruning and extensions, and an NNUE evaluation whose network
 (`networks/aurora.nnue`) is built in. A hand-crafted evaluation is also available.
 The tools to tune and [train](tools/nnue/README.md) both are included.
+
+Playing strength is about 3690 on the CCRL Blitz scale by our own matches against Stockfish 15
+and Berserk 13 (December 2026, one thread, give or take 13); it has no official rating yet.
+
+## Download
+
+Ready-made programs are on the releases page. They need a 64-bit processor with AVX2 (Intel
+since about 2013, AMD since about 2015) and nothing else installed; the network is inside.
+
+| File ends in | For |
+| --- | --- |
+| `windows-avx2.exe` | 64-bit Windows (tested on Windows 11) |
+| `linux-avx2` | Linux; make it executable first with `chmod +x` |
+
+Add the file to any chess program that supports UCI engines. It has no opening book, does not
+use endgame tablebases, and does not support Chess960.
 
 ## Build (Linux: clang/gcc)
 
@@ -76,7 +93,7 @@ Run (PowerShell):
 | `Threads` | 1 | Search threads; more than one makes results vary from run to run |
 | `Move Overhead` | 10 | Milliseconds kept back each move, with a clock or a fixed time per move, for the GUI; raise it if the engine loses on time |
 | `Ponder` | false | Tells the GUI the engine can think on the opponent's time |
-| `Contempt` | 0 | Centipawns by which a draw counts as worse than level for Aurora, which then also avoids exchanges; for weaker opponents, about 20 to 50. Below 0 it welcomes a draw. Not used in infinite analysis |
+| `Contempt` | 0 | Centipawns by which a draw counts as worse than level for the engine, which then also avoids exchanges; for weaker opponents, about 20 to 50. Below 0 it welcomes a draw. Not used in infinite analysis |
 | `Optimism` | 4 | Centipawns, at most, added for the side that is already ahead, more so with more pieces left |
 | `UseNNUE` | true | Use the neural network rather than the hand-crafted evaluation |
 | `NNUEFile` | `<empty>` | Use this network instead of the built-in one |
@@ -102,3 +119,22 @@ count and speed. The count is deterministic, so quote it in commit messages: a
 refactor or speed-up must leave it unchanged, and a change to search or evaluation
 should be confirmed with self-play (for example an SPRT in fastchess or
 cutechess-cli) rather than with tests alone.
+
+## Release builds
+
+`tools/build_release.sh linux` and `tools/build_release.sh windows` make the files of a release in
+`build/release`. The name, version and author are in `src/version.h`.
+
+## Training data and credits
+
+The network was trained with [bullet](https://github.com/jw1912/bullet) on positions and scores
+from Stockfish's public
+[training data](https://huggingface.co/datasets/official-stockfish/master-binpacks), which is under
+the Open Database License. It was not trained on this engine's own games.
+The threat inputs follow the layout of an example in bullet
+(MIT licence, Copyright (c) 2023 Jamie Whiting; see `THIRD_PARTY.md`).
+
+## Licence
+
+Copyright (C) 2026 Charlie Godfrey. This program is free software under the
+[GNU General Public License, version 3](LICENSE), and comes without any warranty.

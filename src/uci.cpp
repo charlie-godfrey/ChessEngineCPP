@@ -7,6 +7,7 @@
 #include "position.h"
 #include "search.h"
 #include "time_manager.h"
+#include "version.h"
 
 #include <algorithm>
 #include <chrono>
@@ -152,8 +153,8 @@ bool Uci::handleCommand(const std::string& line) {
 }
 
 void Uci::handleUci() {
-  send("id name Aurora");
-  send("id author Aurora Team");
+  send(std::string("id name ") + kEngineName + " " + kEngineVersion);
+  send(std::string("id author ") + kEngineAuthor);
   send("option name Hash type spin default 64 min 1 max 4096");
   send("option name Threads type spin default 1 min 1 max " + std::to_string(kMaxThreads));
   send("option name Move Overhead type spin default " + std::to_string(kDefaultMoveOverhead) +

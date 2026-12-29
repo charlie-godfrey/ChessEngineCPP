@@ -1,6 +1,7 @@
 #include "play.h"
 #include "position.h"
 #include "uci.h"
+#include "version.h"
 
 #include <iostream>
 #include <string>
@@ -24,7 +25,7 @@ int main(int argc, char** argv) {
 
   // Default CLI mode (simple)
   aurora::Position position;
-  std::cout << "Aurora CLI\n";
+  std::cout << aurora::kEngineName << " " << aurora::kEngineVersion << "\n";
   std::cout << "Modes:\n";
   std::cout << "  aurora_cli uci   - UCI protocol mode\n";
   std::cout << "  aurora_cli play  - Interactive play mode\n";
