@@ -167,8 +167,25 @@ inline int listThreats(const ThreatBoard& board, std::uint32_t* keys) {
   return n;
 }
 
-// The threats that differ between two boards, given the squares that do.
-inline void compareThreats(const ThreatBoard& before, const ThreatBoard& now, Bitboard changed,
+// Where the pieces of a board are.
+struct PieceKinds {
+  Bitboard white_pawns, black_pawns, knights, bishops, rooks, queens;
+
+  explicit PieceKinds(const Position& position) {
+    const auto both = [&](PieceType type) {
+      return position.pieces(Color::White, type) | position.pieces(Color::Black, type);
+    };
+    white_pawns = position.pieces(Color::White, PieceType::Pawn);
+    black_pawns = position.pieces(Color::Black, PieceType::Pawn);
+    knights = both(PieceType::Knight);
+    bishops = both(PieceType::Bishop);
+    rooks = both(PieceType::Rook);
+    queens = both(PieceType::Queen);
+  }
+};
+
+// The threats that differ between two boards, given the squares that do. `kinds` is of `now`.
+inline void compareThreats(const ThreatBoard& before, const ThreatBoard& now, const PieceKinds& kinds, Bitboard changed,
                            std::uint32_t* added, int& added_count, std::uint32_t* removed, int& removed_count) {
   // Pieces elsewhere that attack a changed square on either board: a victim of theirs may
   // have come or gone there, or their line may have been opened or closed.
@@ -184,28 +201,30 @@ inline void compareThreats(const ThreatBoard& before, const ThreatBoard& now, Bi
   const Bitboard targets = changed & (before.for_pawns | now.for_pawns);
   pawns_below = (targets >> 7 & kNotA) | (targets >> 9 & kNotH);
   pawns_above = (targets << 7 & kNotH) | (targets << 9 & kNotA);
-  Bitboard check = 0;
   const Bitboard still = now.no_king & ~changed;
-  for (Bitboard rest = still & (diagonal | straight | jumps | pawns_below | pawns_above); rest; rest &= rest - 1) {
-    const int square = lsb_index(rest);
-    const Bitboard bit = rest & -rest;
-    Bitboard reach;
-    switch (now.piece[square]) {
-      case 0: reach = pawns_below; break;
-      case 6: reach = pawns_above; break;
-      case 1: case 7: reach = jumps; break;
-      case 2: case 8: reach = diagonal; break;
-      case 3: case 9: reach = straight; break;
-      default: reach = diagonal | straight; break;
+  // One kind of piece at a time, so that the processor can foresee what comes next.
+  const auto each = [&](Bitboard pieces, auto attacked_by) {
+    for (; pieces; pieces &= pieces - 1) {
+      const int square = lsb_index(pieces);
+      const Bitboard a = attacked_by(before, square), b = attacked_by(now, square);
+      removed_count = addThreats(removed, removed_count, before, square, a & (~b | changed));
+      added_count = addThreats(added, added_count, now, square, b & (~a | changed));
     }
-    check |= reach & bit;
-  }
-  for (; check; check &= check - 1) {
-    const int square = lsb_index(check);
-    const Bitboard a = before.victims(square), b = now.victims(square);
-    removed_count = addThreats(removed, removed_count, before, square, a & (~b | changed));
-    added_count = addThreats(added, added_count, now, square, b & (~a | changed));
-  }
+  };
+  const auto any = [](const ThreatBoard& board, int square) { return board.victims(square); };
+  if (const Bitboard pawns = still & ((kinds.white_pawns & pawns_below) | (kinds.black_pawns & pawns_above))) each(pawns, any);
+  each(still & kinds.knights & jumps, [](const ThreatBoard& board, int square) {
+    return board.no_king & attacks::KnightAtt[static_cast<std::size_t>(square)];
+  });
+  each(still & kinds.bishops & diagonal, [](const ThreatBoard& board, int square) {
+    return board.no_king_queen & magic::bishopAttacks(square, board.occ);
+  });
+  each(still & kinds.rooks & straight, [](const ThreatBoard& board, int square) {
+    return board.no_king_queen & magic::rookAttacks(square, board.occ);
+  });
+  each(still & kinds.queens & (diagonal | straight), [](const ThreatBoard& board, int square) {
+    return board.no_king & magic::queenAttacks(square, board.occ);
+  });
   for (Bitboard rest = changed; rest;) {
     const int square = pop_lsb(rest);
     removed_count = addThreats(removed, removed_count, before, square, before.victims(square));

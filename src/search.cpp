@@ -5,14 +5,21 @@
 #include "magic.h"
 #include "makemove.h"
 #include "movegen.h"
+#include "prefetch.h"
 #include "time_manager.h"
 #include "zobrist.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <thread>
 #include <utility>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace aurora {
 
@@ -54,7 +61,34 @@ int mvv_lva(Move move) {
 template <typename ScoredMove>
 void pick_best(ScoredMove* moves, int count, int i) {
   int best = i;
-  for (int j = i + 1; j < count; ++j) {
+  int j = i + 1;
+#if defined(__AVX2__)
+  static_assert(sizeof(ScoredMove) == 8 && offsetof(ScoredMove, score) == 4);
+  if (count - i >= 8) {
+    // The highest score first, then the first move that has it.
+    const auto at = [&](int k) {
+      return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(moves + k));
+    };
+    const int last = count - 4;  // The last vector may overlap the one before it.
+    __m256i high = at(last);
+    for (int k = i; k < last; k += 4) high = _mm256_max_epi32(high, at(k));
+    alignas(32) int lanes[8];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), high);
+    const int top = std::max(std::max(lanes[1], lanes[3]), std::max(lanes[5], lanes[7]));
+    const __m256i wanted = _mm256_set1_epi32(top);
+    for (int k = i;; k += 4) {
+      const int from = std::min(k, last);
+      const int hits =
+          _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(at(from), wanted))) & 0xAA;
+      if (hits != 0) {
+        best = from + std::countr_zero(static_cast<unsigned>(hits)) / 2;
+        break;
+      }
+    }
+    j = count;
+  }
+#endif
+  for (; j < count; ++j) {
     if (moves[j].score > moves[best].score) best = j;
   }
   std::swap(moves[i], moves[best]);
@@ -134,12 +168,12 @@ void Search::startNewSearch() {
   // Keep half of what the last search learned about each move.
   for (auto& side : history_) {
     for (auto& threat : side) {
-      for (int& v : threat) v /= 2;
+      for (auto& v : threat) v /= 2;
     }
   }
   for (auto& squares : capture_history_) {
     for (auto& victims : squares) {
-      for (int& v : victims) v /= 2;
+      for (auto& v : victims) v /= 2;
     }
   }
   nodes_searched_ = 0;
@@ -254,6 +288,10 @@ int Search::rawEvaluation(const Position& position) {
   if (!nnue::enabled()) return evaluate_now();  // The other evaluation is not kept.
   int score = eval_cache_.find(position.key());
   if (score == EvalCache::kMiss) {
+    // corrected() reads these next; they arrive while the network runs.
+    const auto slots = correctionSlots(position);
+    const int stm = static_cast<int>(position.side_to_move());
+    for (std::size_t i = 0; i < slots.size(); ++i) prefetchLine(&correction_[i][stm][slots[i]]);
     score = evaluate_now();
     eval_cache_.store(position.key(), score);
   }
@@ -379,7 +417,7 @@ void Search::updateCorrection(const Position& position, int difference, int dept
 }
 
 void Search::updateCaptureHistory(Move move, int depth, bool good) {
-  int& entry = captureHistory(move);
+  std::int16_t& entry = captureHistory(move);
   const int bonus = std::min(params_.history_bonus * depth, params_.history_bonus_max);
   nudge(entry, good ? bonus : -bonus, kHistoryLimit);
 }
@@ -582,6 +620,7 @@ int Search::see(const Position& position, Square from, Square to, bool quiet_too
 
   gain[d] = target == Piece::None ? 0 : piece_value(piece_type_of(target));
   PieceType current_pt = piece_type_of(attacker);
+  Bitboard attackers = 0;
 
   do {
     d++;
@@ -592,8 +631,23 @@ int Search::see(const Position& position, Square from, Square to, bool quiet_too
     occ ^= from_bb;
     stm = opposite(stm);
 
-    Bitboard att = allAttackers(position, sq, occ);
-    Bitboard stm_att = att & position.occ(stm);
+    // Every attacker once, then only those a capture uncovers behind the piece that made it.
+    if (d == 1) {
+      attackers = allAttackers(position, sq, occ);
+    } else {
+      const auto both = [&](PieceType type) {
+        return position.pieces(Color::White, type) | position.pieces(Color::Black, type);
+      };
+      const bool both_ways = current_pt == PieceType::King || current_pt == PieceType::Queen;
+      if (both_ways || current_pt == PieceType::Pawn || current_pt == PieceType::Bishop) {
+        attackers |= magic::bishopAttacks(sq, occ) & (both(PieceType::Bishop) | both(PieceType::Queen));
+      }
+      if (both_ways || current_pt == PieceType::Rook) {
+        attackers |= magic::rookAttacks(sq, occ) & (both(PieceType::Rook) | both(PieceType::Queen));
+      }
+      attackers &= occ;
+    }
+    Bitboard stm_att = attackers & position.occ(stm);
     if (!stm_att) break;
 
     // Pick least valuable attacker
@@ -1271,6 +1325,15 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       condemned = params_.see_checks && prune &&
                   (is_capture(move) || see_score < -params_.see_capture_margin * depth);
     }
+    // Checks are not pruned, unless condemned.
+    bool gives_check = false;
+    if (prune) {
+      gives_check = !condemned && checks.givenBy(position, move);
+      if (!gives_check) {
+        best_score = std::max(best_score, most);
+        continue;
+      }
+    }
     int reduction = 0;
     int fine_reduction = 0;  // In 1024ths of a ply.
     if (may_reduce && depth >= params_.lmr_min_depth &&
@@ -1293,13 +1356,8 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
       }
       reduction = std::clamp(fine_reduction / 1024, 0, std::max(0, new_depth - 1));
     }
-    if (!condemned && (prune || reduction > 0) && checks.givenBy(position, move)) {
-      prune = false;
+    if (gives_check || (reduction > 0 && checks.givenBy(position, move))) {
       reduction = std::clamp((fine_reduction - 1024) / 1024, 0, std::max(0, new_depth - 1));
-    }
-    if (prune) {
-      best_score = std::max(best_score, most);
-      continue;
     }
 
     const int extension = is_hash_move ? singular_extension : 0;

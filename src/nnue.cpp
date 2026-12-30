@@ -38,6 +38,8 @@ struct Network {
   // [head][input][unit]: inputs are the own side's kAccDim / 2 activations, then
   // the opponent's. Kept input by input so that a zero activation costs nothing.
   alignas(64) std::array<std::array<UnitWeights, kAccDim>, kOutputBuckets> hidden_weights;
+  // The same weights for two inputs at a time: [head][input / 2][unit][input % 2].
+  alignas(64) std::array<std::array<std::array<std::int16_t, 2 * kHidden>, kAccDim / 2>, kOutputBuckets> hidden_pairs;
   std::array<std::array<float, kHidden>, kOutputBuckets> hidden_bias;
   // [head][input][unit]: turned around from the file's [head][unit][input], so that
   // an input of zero, which most are, costs nothing.
@@ -170,8 +172,8 @@ void apply(const Delta& delta, bool backwards, const Accumulator& from, Accumula
   const Side& source = from.values[perspective];
   Side& values = to.values[perspective];
   // Every move adds and removes at least one piece.
-  const std::int16_t* plus[2];
-  const std::int16_t* minus[2];
+  const std::int16_t* plus[2] = {};
+  const std::int16_t* minus[2] = {};
   for (int i = 0; i < added_count; ++i) {
     plus[i] = weights_for(perspective, view, added[i].piece, added[i].square).data();
   }
@@ -327,7 +329,11 @@ void computeThreats(const Position& position, NnueState& state) {
     }
   }
 
-  const ThreatBoard now = threatBoard(acc.board);
+  const PieceKinds kinds(position);
+  const Bitboard now_no_king = position.occ_all() & ~(position.pieces(Color::White, PieceType::King) |
+                                                      position.pieces(Color::Black, PieceType::King));
+  const ThreatBoard now{acc.board.data(), position.occ_all(), now_no_king, now_no_king & ~kinds.queens,
+                        kinds.knights | kinds.rooks};
   std::uint32_t added[256], removed[256];
   int added_count = 0, removed_count = 0;
   bool listed = false;
@@ -367,7 +373,7 @@ void computeThreats(const Position& position, NnueState& state) {
     if (!same) {
       added_count = removed_count = 0;
       if (board) {
-        compareThreats(threatBoard(*board), now, changed, added, added_count, removed, removed_count);
+        compareThreats(threatBoard(*board), now, kinds, changed, added, added_count, removed, removed_count);
       } else {
         added_count = listThreats(now, added);
       }
@@ -569,6 +575,66 @@ void addActive(const std::uint16_t* inputs, int count, const std::int16_t* first
 #endif
 }
 
+#if defined(__AVX2__) && AURORA_NNUE_THREAT_DIM > 0
+// As listActive() and addActive() for `units` inputs, whose sums are pieces + threats (or
+// pieces alone, if threats is null), but with every activation worked out, 16 at a time, and
+// the inputs taken in pairs. Returns false, having done nothing, if so many are active that
+// the other way would have rounded in between.
+bool addPairs(const std::int16_t* first, const std::int16_t* second, const std::int16_t* threats_first,
+              const std::int16_t* threats_second, int units,
+              const std::array<std::int16_t, 2 * kHidden>* weights, Units& z) {
+  static_assert(kHidden == 16 && ((kQA * kQA + 1) >> 1) <= 32767);
+  alignas(64) std::array<std::int16_t, kHalf> active;
+  std::uint16_t pairs[kHalf / 2 + 8];
+  int count = 0;
+  const __m256i zero = _mm256_setzero_si256();
+  const __m256i top = _mm256_set1_epi16(kQA);
+  const auto at = [](const std::int16_t* p) { return _mm256_load_si256(reinterpret_cast<const __m256i*>(p)); };
+  for (int k = 0; k < units; k += 64) {
+    std::uint32_t mask = 0;
+    for (int part = 0; part < 4; ++part) {
+      const int i = k + 16 * part;
+      __m256i x = at(first + i), y = at(second + i);
+      if (threats_first) {
+        x = _mm256_adds_epi16(x, at(threats_first + i));
+        y = _mm256_adds_epi16(y, at(threats_second + i));
+      }
+      x = _mm256_min_epi16(_mm256_max_epi16(x, zero), top);
+      y = _mm256_min_epi16(_mm256_max_epi16(y, zero), top);
+      const __m256i a = _mm256_avg_epu16(_mm256_mullo_epi16(x, y), zero);  // (x * y + 1) >> 1
+      _mm256_store_si256(reinterpret_cast<__m256i*>(active.data() + i), a);
+      const int none = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a, zero)));
+      mask |= static_cast<std::uint32_t>(~none & 0xff) << (8 * part);
+    }
+    // Usually only a few, so write four at once and go round again only for more.
+    const std::uint16_t base = static_cast<std::uint16_t>(k / 2);
+    const int found = std::popcount(mask);
+    for (int n = 0; n < found; n += 4) {
+      for (int m = 0; m < 4; ++m) {
+        pairs[count + n + m] = static_cast<std::uint16_t>(base + std::countr_zero(mask));
+        mask &= mask - 1;
+      }
+    }
+    count += found;
+  }
+  if (2 * count > g_network->flush_inputs) return false;
+  if (count == 0) return true;
+  __m256i low = zero, high = zero;
+  for (int n = 0; n < count; ++n) {
+    std::int32_t two;
+    std::memcpy(&two, active.data() + 2 * pairs[n], sizeof(two));
+    const __m256i pair = _mm256_set1_epi32(two);
+    const std::int16_t* w = weights[pairs[n]].data();
+    low = _mm256_add_epi32(low, _mm256_madd_epi16(pair, at(w)));
+    high = _mm256_add_epi32(high, _mm256_madd_epi16(pair, at(w + 16)));
+  }
+  const __m256 scale = _mm256_set1_ps(2.0f * (1.0f / (static_cast<float>(kQA) * kQA * kQH)));
+  _mm256_storeu_ps(z.data(), _mm256_add_ps(_mm256_loadu_ps(z.data()), _mm256_mul_ps(_mm256_cvtepi32_ps(low), scale)));
+  _mm256_storeu_ps(z.data() + 8, _mm256_add_ps(_mm256_loadu_ps(z.data() + 8), _mm256_mul_ps(_mm256_cvtepi32_ps(high), scale)));
+  return true;
+}
+#endif
+
 bool within(const std::int16_t* values, std::size_t count, int limit) {
   return std::all_of(values, values + count, [limit](int v) { return std::abs(v) <= limit; });
 }
@@ -657,7 +723,7 @@ bool load(std::istream& in) {
   for (int b = 0; b < kOutputBuckets; ++b) {
     for (int j = 0; j < kHidden; ++j) {
       for (int i = 0; i < kAccDim; ++i) {
-        network->hidden_weights[b][i][j] =
+        network->hidden_pairs[b][i / 2][2 * j + i % 2] = network->hidden_weights[b][i][j] =
             hidden[(static_cast<std::size_t>(b) * kHidden + j) * kAccDim + i];
       }
     }
@@ -727,18 +793,6 @@ void push(NnueState& state, const Delta& delta, const Position& position) {
   next.delta = delta;
   next.view = {static_cast<std::uint8_t>(white_view), static_cast<std::uint8_t>(black_view)};
   next.forget();
-#if defined(__GNUC__) || defined(__clang__)
-  // The position is probably evaluated soon: start fetching the weights that takes.
-  for (int p = 0; p < 2; ++p) {
-    const auto fetch = [&](const Delta::Change& change) {
-      const char* row = reinterpret_cast<const char*>(
-          weights_for(p, next.view[p], change.piece, change.square).data());
-      for (std::size_t at = 0; at < sizeof(Side); at += 64) __builtin_prefetch(row + at, 0, 2);
-    };
-    for (int i = 0; i < delta.added_count; ++i) fetch(delta.added[i]);
-    for (int i = 0; i < delta.removed_count; ++i) fetch(delta.removed[i]);
-  }
-#endif
 }
 
 void pop(NnueState& state) {
@@ -772,18 +826,26 @@ int evaluate(const Position& position) {
     const UnitWeights* rows = weights.data() + side * kHalf;
 #if AURORA_NNUE_THREAT_DIM > 0
     constexpr int kReach = kThreatDim / 2;
-    alignas(64) std::int16_t sums[2][kReach];
-    for (int half = 0; half < 2; ++half) {
-      combine(pieces + half * kHalf, acc.threat_values[view].data() + half * kReach, sums[half]);
+    const std::int16_t* threats = acc.threat_values[view].data();
+#if defined(__AVX2__)
+    const auto* pairs = g_network->hidden_pairs[bucket].data() + side * kHalf / 2;
+    if (!addPairs(pieces, pieces + kHalf, threats, threats + kReach, kReach, pairs, z))
+#endif
+    {
+      alignas(64) std::int16_t sums[2][kReach];
+      for (int half = 0; half < 2; ++half) combine(pieces + half * kHalf, threats + half * kReach, sums[half]);
+      addActive(inputs.data(), listActive(sums[0], sums[1], kReach, inputs.data()), sums[0], sums[1], rows, z);
     }
-    addActive(inputs.data(), listActive(sums[0], sums[1], kReach, inputs.data()), sums[0], sums[1], rows, z);
 #else
     constexpr int kReach = 0;
 #endif
     if constexpr (kReach < kHalf) {
       const std::int16_t* first = pieces + kReach;
       const std::int16_t* second = pieces + kHalf + kReach;
-      addActive(inputs.data(), listActive(first, second, kHalf - kReach, inputs.data()), first, second, rows + kReach, z);
+#if defined(__AVX2__) && AURORA_NNUE_THREAT_DIM > 0
+      if (!addPairs(first, second, nullptr, nullptr, kHalf - kReach, pairs + kReach / 2, z))
+#endif
+        addActive(inputs.data(), listActive(first, second, kHalf - kReach, inputs.data()), first, second, rows + kReach, z);
     }
   }
   // As nnue::tail(), input by input.

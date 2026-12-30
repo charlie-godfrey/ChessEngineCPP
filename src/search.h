@@ -134,10 +134,10 @@ class Search {
 
   // Quiet history: [color][threat][from * 64 + to], where threat is 2 if the
   // opponent attacks the from square, plus 1 if it attacks the to square.
-  std::array<std::array<std::array<int, 4096>, 4>, 2> history_{};
+  std::array<std::array<std::array<std::int16_t, 4096>, 4>, 2> history_{};
 
   // Capture history: [piece][to][captured_type]
-  std::array<std::array<std::array<int, 6>, 64>, 12> capture_history_{};
+  std::array<std::array<std::array<std::int16_t, 6>, 64>, 12> capture_history_{};
 
   static constexpr int kLmrMaxDepth = 64;
   static constexpr int kLmrMaxMoves = 64;
@@ -250,7 +250,7 @@ class Search {
   void buildLmrTable();
   void updateQuietHistories(Color color, Move move, int bonus, int ply);
   void updateContinuation(Move move, int bonus, int ply);
-  int& captureHistory(Move move) {
+  std::int16_t& captureHistory(Move move) {
     return capture_history_[static_cast<int>(moved_piece(move))][square_index(to_square(move))]
                            [static_cast<int>(piece_type_of(captured_piece(move)))];
   }
