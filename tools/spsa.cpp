@@ -219,7 +219,6 @@ const std::vector<Feature>& featureList() {
     {"lmp_history", {{&P::lmp_history, 0}}},
     {"see_history", {{&P::see_history, 0}}},
     {"see_capture_history", {{&P::see_capture_history, 0}}},
-    {"q_standpat_blend", {{&P::q_standpat_blend, 0}}},
     {"q_see_margin", {{&P::q_see_margin, 0}}},
     {"q_move_limit", {{&P::q_move_limit, 8}}},
     {"q_evasion_history", {{&P::q_evasion_history, 0}}},
@@ -235,6 +234,8 @@ const std::vector<Feature>& featureList() {
     {"surprise_bonus", {{&P::surprise_bonus, 0}}},
     {"pv_prune", {{&P::pv_prune, 0}}},
     {"corr_fail_low", {{&P::corr_fail_low, 0}}},
+    {"see_pins", {{&P::see_pins, 0}}},
+    {"asp_low_beta", {{&P::asp_low_beta, 0}}},
   };
   return list;
 }

@@ -67,7 +67,6 @@ struct SearchParams {
   int correction_minor = 50;
   int correction_major = 32;
   int correction_continuation = 32;
-  int q_standpat_blend = 655;       // Stand pat above beta returns this share (/1024) back to beta (0 = off).
   int q_see_margin = 28;             // Quiescence skips captures losing more than this.
   int fifty_scale = 359;            // Evaluation times (fifty_scale - halfmove clock) / fifty_scale (off at the maximum).
 
@@ -110,6 +109,10 @@ struct SearchParams {
   int surprise_bonus = 1;  // Bigger history changes when the evaluation did not see the cutoff coming.
   int pv_prune = 1;        // Skip late quiet moves at PV nodes too, except at the root.
   int corr_fail_low = 1;   // Learn from a node that failed low even if its best move is a capture.
+
+  // Added 30 December 2026 (0 = off).
+  int see_pins = 1;      // Pinned pieces do not take part in exchanges off the pin line.
+  int asp_low_beta = 1;  // After a root search fails low, beta comes half way down too.
 
   int delta_margin = 476;
 };

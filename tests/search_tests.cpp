@@ -2,6 +2,7 @@
 #include "makemove.h"
 #include "move.h"
 #include "movegen.h"
+#include "nnue.h"
 #include "position.h"
 #include "search.h"
 #include "time_manager.h"
@@ -429,6 +430,34 @@ void test_eval_diff_history() {
   std::cout << "[OK] Evaluation difference history\n";
 }
 
+// Each of these has to change the search somewhere, or its switch is not connected.
+void test_pin_and_window_switches() {
+  using P = aurora::SearchParams;
+  if (!aurora::nnue::loadDefault()) return;  // The other evaluation hardly uses some of them.
+  aurora::nnue::setEnabled(true);
+  const auto nodes = [](const char* fen, int P::*off) {
+    aurora::Position position;
+    CHECK(position.setFromFEN(fen));
+    aurora::SearchParams params;
+    if (off) params.*off = 0;
+    aurora::Search search;
+    search.setParams(params);
+    search.start(position, 10);
+    return search.nodesSearched();
+  };
+  for (int P::*off : {&P::see_pins, &P::asp_low_beta}) {
+    bool changed = false;
+    for (const char* fen : {"rnbqkb1r/pppp1ppp/8/4P3/6n1/7P/PPPNPPP1/R1BQKBNR b KQkq - 0 1",
+                            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+                            "4r1k1/2pbr2p/1p1p2p1/p1nP4/P1PN1P1q/1P2PB2/3Q3P/4R1RK b - - 2 34"}) {
+      changed = changed || nodes(fen, off) != nodes(fen, nullptr);
+    }
+    CHECK(changed);
+  }
+  aurora::nnue::setEnabled(false);
+  std::cout << "[OK] Pin and window switches\n";
+}
+
 // Won endings the network misjudges on its own: it preferred king moves to promoting.
 void test_lone_king_endings() {
   const auto search = [](const char* fen, int depth, std::string& move) {
@@ -719,6 +748,7 @@ int main() {
   test_search_repetition_history();
   test_search_is_deterministic();
   test_eval_diff_history();
+  test_pin_and_window_switches();
   test_lone_king_endings();
   test_search_tactics();
   test_search_draws();

@@ -225,6 +225,16 @@ class Search {
               bool allow_null, bool cut_node);
   int quiescence(Position& position, int alpha, int beta, int ply);
 
+  // Sliders that pin a piece to each side's king, for the last position see() met.
+  struct Pins {
+    ZobristKey key = 0;
+    std::array<bool, 2> known{};
+    std::array<Bitboard, 2> pinners{};
+  };
+  mutable Pins pins_;
+  // The pieces of `color` that may not capture on `to`, with `occ` still on the board.
+  Bitboard pinnedAwayFrom(const Position& position, Color color, int to, Bitboard occ) const;
+
   void makeMove(Position& position, Move move, Undo& undo);
   void unmakeMove(Position& position, Move move, const Undo& undo);
 

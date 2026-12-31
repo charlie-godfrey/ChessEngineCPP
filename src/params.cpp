@@ -133,7 +133,6 @@ const std::vector<SearchParamInfo>& searchParamList() {
     {"correction_minor", &P::correction_minor, 0, 160, 8},
     {"correction_major", &P::correction_major, 0, 160, 8},
     {"correction_continuation", &P::correction_continuation, 0, 160, 8},
-    {"q_standpat_blend", &P::q_standpat_blend, 0, 1024, 64},
     {"q_see_margin", &P::q_see_margin, 0, 300, 15},
     {"fifty_scale", &P::fifty_scale, 100, 2000, 50},
     {"q_move_limit", &P::q_move_limit, 1, 8, 1},
@@ -155,6 +154,8 @@ const std::vector<SearchParamInfo>& searchParamList() {
     {"surprise_bonus", &P::surprise_bonus, 0, 1, 1},
     {"pv_prune", &P::pv_prune, 0, 1, 1},
     {"corr_fail_low", &P::corr_fail_low, 0, 1, 1},
+    {"see_pins", &P::see_pins, 0, 1, 1},
+    {"asp_low_beta", &P::asp_low_beta, 0, 1, 1},
     {"delta_margin", &P::delta_margin, 20, 900, 25},
   };
   return list;

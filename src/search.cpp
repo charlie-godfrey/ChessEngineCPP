@@ -599,6 +599,40 @@ Bitboard Search::allAttackers(const Position& position, int sq, Bitboard occ) co
   return att & occ;
 }
 
+Bitboard Search::pinnedAwayFrom(const Position& position, Color color, int to,
+                                Bitboard occ) const {
+  const int c = static_cast<int>(color);
+  const int king = square_index(position.king_square(color));
+  if (pins_.key != position.key()) {
+    pins_.key = position.key();
+    pins_.known = {};
+  }
+  if (!pins_.known[c]) {
+    pins_.known[c] = true;
+    pins_.pinners[c] = 0;
+    const Color them = opposite(color);
+    const Bitboard queens = position.pieces(them, PieceType::Queen);
+    Bitboard sliders =
+        (magic::RookRays[king] & (position.pieces(them, PieceType::Rook) | queens)) |
+        (magic::BishopRays[king] & (position.pieces(them, PieceType::Bishop) | queens));
+    while (sliders) {
+      const int slider = pop_lsb(sliders);
+      const Bitboard between = BetweenBB[king][slider] & position.occ_all();
+      if (popcount(between) == 1 && (between & position.occ(color))) {
+        pins_.pinners[c] |= Bitboard{1} << slider;
+      }
+    }
+  }
+  Bitboard pinned = 0;
+  Bitboard pinners = pins_.pinners[c] & occ;  // A pinner that has captured pins no more.
+  while (pinners) {
+    const int slider = pop_lsb(pinners);
+    const Bitboard line = BetweenBB[king][slider];
+    if (slider != to && !(line >> to & 1)) pinned |= line & position.occ(color);
+  }
+  return pinned;
+}
+
 int Search::see(const Position& position, Square from, Square to, bool quiet_too) const {
   const Piece attacker = position.piece_on(from);
   if (attacker == Piece::None) return 0;
@@ -648,6 +682,7 @@ int Search::see(const Position& position, Square from, Square to, bool quiet_too
       attackers &= occ;
     }
     Bitboard stm_att = attackers & position.occ(stm);
+    if (stm_att && params_.see_pins) stm_att &= ~pinnedAwayFrom(position, stm, sq, occ);
     if (!stm_att) break;
 
     // Pick least valuable attacker
@@ -746,10 +781,7 @@ int Search::quiescence(Position& position, int alpha, int beta, int ply) {
       stand_pat = tt_score_q(tt_entry, ply);
     }
     if (stand_pat >= beta) {
-      // Fail firm: part of the way back to beta, as the true score is likely lower.
-      return isMateScore(stand_pat)
-                 ? stand_pat
-                 : beta + (stand_pat - beta) * (1024 - params_.q_standpat_blend) / 1024;
+      return stand_pat;
     }
     best_score = stand_pat;
     alpha = std::max(alpha, stand_pat);
@@ -1063,6 +1095,14 @@ int Search::negamax(Position& position, int depth, int alpha, int beta, int ply,
   // A move that repeats an earlier position is available: at least a draw.
   if (!root && alpha < drawScore(position) && hasUpcomingRepetition(position, ply)) {
     alpha = drawScore(position);
+    if (alpha >= beta) return alpha;
+  }
+
+  // Mate distance: nothing below here can beat a shorter mate that is already found, as the
+  // worst is to be mated now and the best is to mate with the next move.
+  if (!root) {
+    alpha = std::max(alpha, -kScoreMate + ply);
+    beta = std::min(beta, kScoreMate - ply - 1);
     if (alpha >= beta) return alpha;
   }
 
@@ -1576,6 +1616,7 @@ Move Search::iterate(Position& position, const SearchLimits& limits, int first_d
         score = search_root(alpha, beta);
         if (aborted_ || (score > alpha && score < beta)) break;
         if (score <= alpha) {
+          if (params_.asp_low_beta) beta = (alpha + beta) / 2;
           alpha = std::max(alpha - delta, -kScoreInfinity);
           root_raised_ = kNullMove;
         } else {
