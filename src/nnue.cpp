@@ -22,6 +22,14 @@
 
 #if defined(__SSE2__) || defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define AURORA_NEON  // 64-bit ARM: phones, newer Macs, Raspberry Pi. Same results as AVX2.
+#endif
+
+// The faster first layer, addPairs(), needs one of the two.
+#if (defined(__AVX2__) || defined(AURORA_NEON)) && AURORA_NNUE_THREAT_DIM > 0
+#define AURORA_ADD_PAIRS
 #endif
 
 namespace aurora::nnue {
@@ -76,6 +84,17 @@ int view_of(const Position& position, int perspective) {
   return kingView(perspective, square_index(position.king_square(static_cast<Color>(perspective))));
 }
 
+#if defined(AURORA_NEON)
+// Bit k is the lowest bit of byte k, for 64 bytes that are each all ones or all zeros.
+std::uint64_t moveMask(uint8x16_t a, uint8x16_t b, uint8x16_t c, uint8x16_t d) {
+  const uint8x16_t bit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040201008040201ULL));
+  const uint8x16_t low = vpaddq_u8(vandq_u8(a, bit), vandq_u8(b, bit));
+  const uint8x16_t high = vpaddq_u8(vandq_u8(c, bit), vandq_u8(d, bit));
+  const uint8x16_t all = vpaddq_u8(low, high);
+  return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(all, all)), 0);
+}
+#endif
+
 // dst = src + the sum of `adds` - the sum of `subs`, a block at a time so that each
 // value is loaded and stored once however many pieces change. int16 arithmetic
 // wraps, so the result does not depend on the order. dst may be src.
@@ -96,6 +115,21 @@ void update(const std::int16_t* src, std::int16_t* dst, const std::int16_t* cons
       for (int k = 0; k < kRegs; ++k) r[k] = _mm256_sub_epi16(r[k], _mm256_loadu_si256(at(subs[a] + b + 16 * k)));
     }
     for (int k = 0; k < kRegs; ++k) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + b + 16 * k), r[k]);
+  }
+#elif defined(AURORA_NEON)
+  constexpr int kRegs = 16;
+  constexpr int kBlock = kRegs * 8;
+  static_assert(kAccDim % kBlock == 0);
+  for (int b = 0; b < kAccDim; b += kBlock) {
+    int16x8_t r[kRegs];
+    for (int k = 0; k < kRegs; ++k) r[k] = vld1q_s16(src + b + 8 * k);
+    for (int a = 0; a < add_count; ++a) {
+      for (int k = 0; k < kRegs; ++k) r[k] = vaddq_s16(r[k], vld1q_s16(adds[a] + b + 8 * k));
+    }
+    for (int a = 0; a < sub_count; ++a) {
+      for (int k = 0; k < kRegs; ++k) r[k] = vsubq_s16(r[k], vld1q_s16(subs[a] + b + 8 * k));
+    }
+    for (int k = 0; k < kRegs; ++k) vst1q_s16(dst + b + 8 * k, r[k]);
   }
 #else
   for (int i = 0; i < kAccDim; ++i) {
@@ -258,6 +292,29 @@ void updateThreats(const std::int16_t* src, std::int16_t* dst, const std::int8_t
     }
     for (int k = 0; k < kRegs; ++k) _mm256_store_si256(reinterpret_cast<__m256i*>(dst + b + 16 * k), r[k]);
   }
+#elif defined(AURORA_NEON)
+  constexpr int kRegs = 16;  // In pairs: a row of 16 bytes widens to two.
+  constexpr int kBlock = kRegs * 8;
+  static_assert(kThreatDim % kBlock == 0);
+  for (int b = 0; b < kThreatDim; b += kBlock) {
+    int16x8_t r[kRegs];
+    for (int k = 0; k < kRegs; ++k) r[k] = src ? vld1q_s16(src + b + 8 * k) : vdupq_n_s16(0);
+    for (int a = 0; a < add_count; ++a) {
+      for (int k = 0; k < kRegs; k += 2) {
+        const int8x16_t row = vld1q_s8(adds[a] + b + 8 * k);
+        r[k] = vaddw_s8(r[k], vget_low_s8(row));
+        r[k + 1] = vaddw_high_s8(r[k + 1], row);
+      }
+    }
+    for (int a = 0; a < sub_count; ++a) {
+      for (int k = 0; k < kRegs; k += 2) {
+        const int8x16_t row = vld1q_s8(subs[a] + b + 8 * k);
+        r[k] = vsubw_s8(r[k], vget_low_s8(row));
+        r[k + 1] = vsubw_high_s8(r[k + 1], row);
+      }
+    }
+    for (int k = 0; k < kRegs; ++k) vst1q_s16(dst + b + 8 * k, r[k]);
+  }
 #else
   for (int i = 0; i < kThreatDim; ++i) {
     int v = src ? src[i] : 0;
@@ -279,6 +336,14 @@ ThreatBoard threatBoard(const std::array<std::uint8_t, 64>& board) {
       b = _mm256_or_si256(b, _mm256_cmpeq_epi8(high, _mm256_set1_epi8(static_cast<char>(pieces))))), ...);
     return static_cast<Bitboard>(static_cast<std::uint32_t>(_mm256_movemask_epi8(a))) |
            static_cast<Bitboard>(static_cast<std::uint32_t>(_mm256_movemask_epi8(b))) << 32;
+#elif defined(AURORA_NEON)
+    uint8x16_t found[4];
+    for (int k = 0; k < 4; ++k) {
+      const uint8x16_t part = vld1q_u8(board.data() + 16 * k);
+      found[k] = vdupq_n_u8(0);
+      ((found[k] = vorrq_u8(found[k], vceqq_u8(part, vdupq_n_u8(static_cast<std::uint8_t>(pieces))))), ...);
+    }
+    return moveMask(found[0], found[1], found[2], found[3]);
 #else
     Bitboard found = 0;
     for (int s = 0; s < 64; ++s) found |= static_cast<Bitboard>(((board[static_cast<std::size_t>(s)] == pieces) || ...)) << s;
@@ -298,6 +363,9 @@ Bitboard differences(const std::array<std::uint8_t, 64>& a, const std::array<std
                           _mm256_load_si256(reinterpret_cast<const __m256i*>(b.data() + at)))));
   };
   return ~(static_cast<Bitboard>(half(32)) << 32 | half(0));
+#elif defined(AURORA_NEON)
+  const auto same = [&](int at) { return vceqq_u8(vld1q_u8(a.data() + at), vld1q_u8(b.data() + at)); };
+  return ~moveMask(same(0), same(16), same(32), same(48));
 #else
   Bitboard found = 0;
   for (std::size_t s = 0; s < 64; ++s) found |= static_cast<Bitboard>(a[s] != b[s]) << s;
@@ -420,6 +488,8 @@ void combine(const std::int16_t* pieces, const std::int16_t* threats, std::int16
                        _mm256_adds_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(pieces + k)),
                                          _mm256_load_si256(reinterpret_cast<const __m256i*>(threats + k))));
   }
+#elif defined(AURORA_NEON)
+  for (int k = 0; k < kThreatDim / 2; k += 8) vst1q_s16(out + k, vqaddq_s16(vld1q_s16(pieces + k), vld1q_s16(threats + k)));
 #else
   for (int k = 0; k < kThreatDim / 2; ++k) out[k] = static_cast<std::int16_t>(std::clamp(pieces[k] + threats[k], -32768, 32767));
 #endif
@@ -442,6 +512,14 @@ std::uint64_t bothPositive(const std::int16_t* first, const std::int16_t* second
         _mm256_movemask_epi8(_mm256_cmpgt_epi8(bytes, _mm256_setzero_si256())));
   };
   return static_cast<std::uint64_t>(half(32)) << 32 | half(0);
+#elif defined(AURORA_NEON)
+  const auto part = [&](int k) {
+    const auto positive = [&](int at) {
+      return vmovn_u16(vcgtzq_s16(vminq_s16(vld1q_s16(first + at), vld1q_s16(second + at))));
+    };
+    return vcombine_u8(positive(k), positive(k + 8));
+  };
+  return moveMask(part(0), part(16), part(32), part(48));
 #else
   std::uint64_t mask = 0;
   for (int k = 0; k < 64; ++k) {
@@ -569,6 +647,28 @@ void addActive(const std::uint16_t* inputs, int count, const std::int16_t* first
   }
   _mm256_storeu_ps(z.data(), sum[0]);
   _mm256_storeu_ps(z.data() + 8, sum[1]);
+#elif defined(AURORA_NEON)
+  // As with AVX2: activations rounded to 16 bits, int32 sums.
+  (void)activation;
+  const int flush = g_network->flush_inputs;
+  int k = 0;
+  while (k < count) {
+    int32x4_t sum[4] = {vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0)};
+    for (const int end = std::min(count, k + flush); k < end; ++k) {
+      const int i = inputs[k];
+      const int product = std::min<int>(first[i], kQA) * std::min<int>(second[i], kQA);
+      const std::int16_t a = static_cast<std::int16_t>((product + 1) >> 1);
+      const int16x8_t low = vld1q_s16(weights[i].data());
+      const int16x8_t high = vld1q_s16(weights[i].data() + 8);
+      sum[0] = vmlal_n_s16(sum[0], vget_low_s16(low), a);
+      sum[1] = vmlal_high_n_s16(sum[1], low, a);
+      sum[2] = vmlal_n_s16(sum[2], vget_low_s16(high), a);
+      sum[3] = vmlal_high_n_s16(sum[3], high, a);
+    }
+    for (int j = 0; j < 4; ++j) {
+      vst1q_f32(z.data() + 4 * j, vfmaq_n_f32(vld1q_f32(z.data() + 4 * j), vcvtq_f32_s32(sum[j]), 2.0f * kScale));
+    }
+  }
 #else
   for (int k = 0; k < count; ++k) {
     const float a = activation(inputs[k]);
@@ -578,7 +678,7 @@ void addActive(const std::uint16_t* inputs, int count, const std::int16_t* first
 #endif
 }
 
-#if defined(__AVX2__) && AURORA_NNUE_THREAT_DIM > 0
+#if defined(AURORA_ADD_PAIRS)
 // As listActive() and addActive() for `units` inputs, whose sums are pieces + threats (or
 // pieces alone, if threats is null), but with every activation worked out, 16 at a time, and
 // the inputs taken in pairs. Returns false, having done nothing, if so many are active that
@@ -590,11 +690,17 @@ bool addPairs(const std::int16_t* first, const std::int16_t* second, const std::
   alignas(64) std::array<std::int16_t, kHalf> active;
   std::uint16_t pairs[kHalf / 2 + 8];
   int count = 0;
+#if defined(__AVX2__)
   const __m256i zero = _mm256_setzero_si256();
   const __m256i top = _mm256_set1_epi16(kQA);
   const auto at = [](const std::int16_t* p) { return _mm256_load_si256(reinterpret_cast<const __m256i*>(p)); };
+#else
+  const int16x8_t zero = vdupq_n_s16(0);
+  const int16x8_t top = vdupq_n_s16(kQA);
+#endif
   for (int k = 0; k < units; k += 64) {
     std::uint32_t mask = 0;
+#if defined(__AVX2__)
     for (int part = 0; part < 4; ++part) {
       const int i = k + 16 * part;
       __m256i x = at(first + i), y = at(second + i);
@@ -609,6 +715,29 @@ bool addPairs(const std::int16_t* first, const std::int16_t* second, const std::
       const int none = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a, zero)));
       mask |= static_cast<std::uint32_t>(~none & 0xff) << (8 * part);
     }
+#else
+    uint16x8_t some[4];  // All ones for each pair with an activation that is not zero.
+    for (int part = 0; part < 4; ++part) {
+      uint32x4_t used[2];
+      for (int h = 0; h < 2; ++h) {
+        const int i = k + 16 * part + 8 * h;
+        int16x8_t x = vld1q_s16(first + i), y = vld1q_s16(second + i);
+        if (threats_first) {
+          x = vqaddq_s16(x, vld1q_s16(threats_first + i));
+          y = vqaddq_s16(y, vld1q_s16(threats_second + i));
+        }
+        x = vminq_s16(vmaxq_s16(x, zero), top);
+        y = vminq_s16(vmaxq_s16(y, zero), top);
+        const uint16x8_t a = vrshrq_n_u16(vreinterpretq_u16_s16(vmulq_s16(x, y)), 1);  // (x * y + 1) >> 1
+        vst1q_s16(active.data() + i, vreinterpretq_s16_u16(a));
+        used[h] = vtstq_u32(vreinterpretq_u32_u16(a), vreinterpretq_u32_u16(a));
+      }
+      some[part] = vcombine_u16(vmovn_u32(used[0]), vmovn_u32(used[1]));
+    }
+    const uint8x16_t none = vdupq_n_u8(0);
+    mask = static_cast<std::uint32_t>(moveMask(vcombine_u8(vmovn_u16(some[0]), vmovn_u16(some[1])),
+                                               vcombine_u8(vmovn_u16(some[2]), vmovn_u16(some[3])), none, none));
+#endif
     // Usually only a few, so write four at once and go round again only for more.
     const std::uint16_t base = static_cast<std::uint16_t>(k / 2);
     const int found = std::popcount(mask);
@@ -622,6 +751,7 @@ bool addPairs(const std::int16_t* first, const std::int16_t* second, const std::
   }
   if (count > g_network->safe_pairs) return false;
   if (count == 0) return true;
+#if defined(__AVX2__)
   __m256i low = zero, high = zero;
   for (int n = 0; n < count; ++n) {
     std::int32_t two;
@@ -634,6 +764,27 @@ bool addPairs(const std::int16_t* first, const std::int16_t* second, const std::
   const __m256 scale = _mm256_set1_ps(2.0f * (1.0f / (static_cast<float>(kQA) * kQA * kQH)));
   _mm256_storeu_ps(z.data(), _mm256_add_ps(_mm256_loadu_ps(z.data()), _mm256_mul_ps(_mm256_cvtepi32_ps(low), scale)));
   _mm256_storeu_ps(z.data() + 8, _mm256_add_ps(_mm256_loadu_ps(z.data() + 8), _mm256_mul_ps(_mm256_cvtepi32_ps(high), scale)));
+#else
+  // The two products of each unit side by side; they are added up at the end.
+  int32x4_t sum[8];
+  for (int32x4_t& part : sum) part = vdupq_n_s32(0);
+  for (int n = 0; n < count; ++n) {
+    std::int32_t two;
+    std::memcpy(&two, active.data() + 2 * pairs[n], sizeof(two));
+    const int16x8_t pair = vreinterpretq_s16_s32(vdupq_n_s32(two));
+    const std::int16_t* w = weights[pairs[n]].data();
+    for (int j = 0; j < 4; ++j) {
+      const int16x8_t row = vld1q_s16(w + 8 * j);
+      sum[2 * j] = vmlal_s16(sum[2 * j], vget_low_s16(row), vget_low_s16(pair));
+      sum[2 * j + 1] = vmlal_high_s16(sum[2 * j + 1], row, pair);
+    }
+  }
+  constexpr float kScale = 2.0f * (1.0f / (static_cast<float>(kQA) * kQA * kQH));
+  for (int j = 0; j < 4; ++j) {
+    const float32x4_t units_sum = vcvtq_f32_s32(vpaddq_s32(sum[2 * j], sum[2 * j + 1]));
+    vst1q_f32(z.data() + 4 * j, vfmaq_n_f32(vld1q_f32(z.data() + 4 * j), units_sum, kScale));
+  }
+#endif
   return true;
 }
 #endif
@@ -853,7 +1004,7 @@ int evaluate(const Position& position) {
 #if AURORA_NNUE_THREAT_DIM > 0
     constexpr int kReach = kThreatDim / 2;
     const std::int16_t* threats = acc.threat_values[view].data();
-#if defined(__AVX2__)
+#if defined(AURORA_ADD_PAIRS)
     const auto* pairs = g_network->hidden_pairs[bucket].data() + side * kHalf / 2;
     if (!addPairs(pieces, pieces + kHalf, threats, threats + kReach, kReach, pairs, z))
 #endif
@@ -868,7 +1019,7 @@ int evaluate(const Position& position) {
     if constexpr (kReach < kHalf) {
       const std::int16_t* first = pieces + kReach;
       const std::int16_t* second = pieces + kHalf + kReach;
-#if defined(__AVX2__) && AURORA_NNUE_THREAT_DIM > 0
+#if defined(AURORA_ADD_PAIRS)
       if (!addPairs(first, second, nullptr, nullptr, kHalf - kReach, pairs + kReach / 2, z))
 #endif
         addActive(inputs.data(), listActive(first, second, kHalf - kReach, inputs.data()), first, second, rows + kReach, z);

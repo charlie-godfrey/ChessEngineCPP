@@ -19,6 +19,8 @@
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 namespace aurora {
@@ -82,6 +84,29 @@ void pick_best(ScoredMove* moves, int count, int i) {
           _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(at(from), wanted))) & 0xAA;
       if (hits != 0) {
         best = from + std::countr_zero(static_cast<unsigned>(hits)) / 2;
+        break;
+      }
+    }
+    j = count;
+  }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+  static_assert(sizeof(ScoredMove) == 8 && offsetof(ScoredMove, score) == 4);
+  if (count - i >= 8) {  // As above.
+    const auto scores = [&](int k) {
+      const int32x4_t a = vreinterpretq_s32_u8(vld1q_u8(reinterpret_cast<const std::uint8_t*>(moves + k)));
+      const int32x4_t b = vreinterpretq_s32_u8(vld1q_u8(reinterpret_cast<const std::uint8_t*>(moves + k + 2)));
+      return vuzp2q_s32(a, b);
+    };
+    const int last = count - 4;
+    int32x4_t high = scores(last);
+    for (int k = i; k < last; k += 4) high = vmaxq_s32(high, scores(k));
+    const int32x4_t wanted = vdupq_n_s32(vmaxvq_s32(high));
+    for (int k = i;; k += 4) {
+      const int from = std::min(k, last);
+      const std::uint64_t hits =
+          vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(vceqq_s32(scores(from), wanted))), 0);
+      if (hits != 0) {
+        best = from + std::countr_zero(hits) / 16;
         break;
       }
     }

@@ -124,6 +124,13 @@ cutechess-cli) rather than with tests alone.
 `tools/build_release.sh linux` and `tools/build_release.sh windows` make the files of a release in
 `build/release`. The name, version and author are in `src/version.h`.
 
+`tools/build_release.sh android` makes one for 64-bit ARM phones (Android 7 or later). It needs the
+[Android NDK](https://developer.android.com/ndk/downloads) and QEMU, which runs the benchmark:
+
+```bash
+ANDROID_NDK=/path/to/android-ndk-r28c tools/build_release.sh android
+```
+
 ## Training data and credits
 
 The network was trained with [bullet](https://github.com/jw1912/bullet) on positions and scores

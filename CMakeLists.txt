@@ -72,7 +72,7 @@ endif()
 # The default network is compiled into the engine.
 set(AURORA_NETWORK_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/default_network.cpp)
 set(AURORA_INCBIN OFF)
-if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR MINGW) AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID OR MINGW) AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   set(AURORA_INCBIN ON)
 endif()
 add_custom_command(
