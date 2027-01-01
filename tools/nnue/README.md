@@ -10,7 +10,7 @@ for the engine and these tools, and `aurora_eval_tests` checks that both compute
 same score.
 
 The width is set when building, with `-DAURORA_NNUE_ACC_DIM=` (a multiple of 256),
-the king zones with `-DAURORA_NNUE_KING_ZONES=` and the units the threats reach with
+the king zones with `-DAURORA_NNUE_KING_ZONES=` (8, 12 or 32) and the units the threats reach with
 `-DAURORA_NNUE_THREAT_DIM=` (0 for none); the engine and trainer must be built with the same
 values. A build folder keeps the values it was first configured with. The built-in network was
 trained with bullet on a GPU, on Stockfish data, not with the trainer here. It started from the

@@ -16,7 +16,7 @@ set(AURORA_PROFILE "" CACHE STRING
 set_property(CACHE AURORA_PROFILE PROPERTY STRINGS "" generate use)
 option(AURORA_TUNE "Offer the search parameters as UCI options" OFF)
 set(AURORA_NNUE_ACC_DIM 1024 CACHE STRING "Width of each side of the NNUE network")
-set(AURORA_NNUE_KING_ZONES 12 CACHE STRING "King zones of the NNUE network: 8, 12, or 3 as in earlier networks")
+set(AURORA_NNUE_KING_ZONES 12 CACHE STRING "King zones of the NNUE network: 8, 12, 32, or 3 as in earlier networks")
 set(AURORA_NNUE_THREAT_DIM 512 CACHE STRING "Units of the NNUE network that the threat inputs reach; 0 leaves them out")
 set(AURORA_NETWORK ${CMAKE_CURRENT_SOURCE_DIR}/networks/aurora.nnue CACHE FILEPATH
     "Network built into the engine; must match the three values above")

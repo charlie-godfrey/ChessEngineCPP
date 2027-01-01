@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <istream>
 #include <memory>
 #include <sstream>
@@ -51,6 +52,8 @@ struct Network {
   // Inputs addActive() may sum in int32 before converting: as many as this
   // network's largest hidden weight allows without overflow (at least 2).
   int flush_inputs = 2;
+  // Pairs of inputs addPairs() may sum in int32, whichever they are. Usually all of them.
+  int safe_pairs = 0;
 #if AURORA_NNUE_THREAT_DIM > 0
   alignas(64) std::array<std::array<std::int8_t, kThreatDim>, kThreatFeatures> threat_weights;
 #endif
@@ -617,7 +620,7 @@ bool addPairs(const std::int16_t* first, const std::int16_t* second, const std::
     }
     count += found;
   }
-  if (2 * count > g_network->flush_inputs) return false;
+  if (count > g_network->safe_pairs) return false;
   if (count == 0) return true;
   __m256i low = zero, high = zero;
   for (int n = 0; n < count; ++n) {
@@ -734,6 +737,29 @@ bool load(std::istream& in) {
     // Each pair adds at most 2 * kMaxActivation * largest to an int32 sum.
     const long long pairs = ((1LL << 31) - 1) / (2 * kMaxActivation * largest);
     network->flush_inputs = static_cast<int>(std::clamp<long long>(2 * pairs, 2, 1 << 20));
+    // For each unit and each stretch of inputs addPairs() takes at once: as many pairs as fit
+    // if the ones with the largest weights are all fully active.
+    network->safe_pairs = kAccDim;
+    constexpr int kReach = kThreatDim / 2;
+    std::vector<long long> sums;
+    for (std::size_t unit = 0; unit < hidden.size(); unit += kAccDim) {
+      for (const auto& [from, to] : {std::pair{0, kReach}, {kReach, kHalf}, {kHalf, kHalf + kReach}, {kHalf + kReach, kAccDim}}) {
+        sums.clear();
+        for (int i = from; i < to; i += 2) {
+          const std::int16_t* w = hidden.data() + unit + i;
+          sums.push_back(std::abs(static_cast<int>(w[0])) + std::abs(static_cast<int>(w[1])));
+        }
+        std::sort(sums.begin(), sums.end(), std::greater<>());
+        long long sum = 0;
+        for (std::size_t n = 0; n < sums.size(); ++n) {
+          sum += sums[n] * kMaxActivation;
+          if (sum >= 1LL << 31) {
+            network->safe_pairs = std::min(network->safe_pairs, static_cast<int>(n));
+            break;
+          }
+        }
+      }
+    }
   }
   const auto finite = [](const auto& values) {
     return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });

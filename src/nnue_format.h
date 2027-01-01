@@ -26,12 +26,12 @@
 namespace aurora::nnue {
 
 constexpr int kPieceFeatures = 12 * 64;
-// Set by the AURORA_NNUE_KING_ZONES build option: 8, 12, or the 3 of earlier networks.
+// Set by the AURORA_NNUE_KING_ZONES build option: 8, 12, 32, or the 3 of earlier networks.
 #ifndef AURORA_NNUE_KING_ZONES
 #define AURORA_NNUE_KING_ZONES 8
 #endif
 constexpr int kKingZones = AURORA_NNUE_KING_ZONES;
-static_assert(kKingZones == 8 || kKingZones == 12 || kKingZones == 3);
+static_assert(kKingZones == 8 || kKingZones == 12 || kKingZones == 32 || kKingZones == 3);
 constexpr int kFeatureDim = kKingZones * kPieceFeatures;
 constexpr int kPositionKinds = 192;
 constexpr int kOutputBuckets = 32;
@@ -117,6 +117,7 @@ constexpr int kingZone(int rank, int file) {
     if (rank < 4) return 4 + 2 * (rank - 1) + (file < 2 ? 0 : 1);
     return rank < 6 ? 10 : 11;
   }
+  if (kKingZones == 32) return rank * 4 + file;  // One for every square.
   if (rank == 0) return file < 2 ? 0 : file == 2 ? 1 : 2;
   if (rank == 1) return file < 2 ? 3 : 4;
   return rank == 2 ? 5 : rank < 5 ? 6 : 7;
@@ -127,6 +128,7 @@ constexpr int kingZone(int rank, int file) {
 // rest of ranks 1-2; and everything further up.
 constexpr int kOldKingZones = 3;
 constexpr int oldKingZone(int zone) {
+  if (kKingZones == 32) return zone < 2 ? 0 : zone < 8 ? 1 : 2;
   if (kKingZones == 12) return zone < 2 ? 0 : zone < 6 ? 1 : 2;
   return kKingZones == 3 ? zone : zone == 0 ? 0 : zone < 5 ? 1 : 2;
 }
