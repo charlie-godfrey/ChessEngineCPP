@@ -6,8 +6,8 @@ generation, a principal variation search with the usual pruning and extensions, 
 (`networks/aurora.nnue`) is built in. A hand-crafted evaluation is also available, but is not tuned and is much weaker.
 The tools to tune and [train](tools/nnue/README.md) both are included.
 
-Playing strength is about 3690 on the CCRL Blitz scale by my own matches against Stockfish 15
-and Berserk 13 (December 2026, one thread, give or take 13); it has no official rating yet.
+Playing strength of version 1.1 is roughly 3710 on the CCRL Blitz scale, by my own match of 659 games
+against Berserk 13 (January 2027, one thread); it has no official rating yet.
 
 ## Download
 
